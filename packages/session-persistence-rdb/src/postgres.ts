@@ -13,7 +13,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { and, desc, eq, gte, sql } from "drizzle-orm";
+import { and, desc, eq, gte, lt, sql } from "drizzle-orm";
 import type { PgAsyncDatabase, PgAsyncTransaction, PgQueryResultHKT } from "drizzle-orm/pg-core";
 import type { SessionHeader, SessionId } from "@deepseek-ai/dsh-session";
 import type { SessionLocation } from "@deepseek-ai/dsh-session-persistence";
@@ -27,7 +27,7 @@ import {
 import { SCHEMA_VERSION, SESSION_PERSISTENCE_SQLITE_APPLICATION_ID } from "./schema.ts";
 import { createTablesSql, toPostgresSchema } from "./adapters/index.ts";
 import { postgresTableDefs } from "./entities/index.ts";
-import { sessionConflictRow, sessionInsertRow, sessionRewriteRow } from "./log.ts";
+import { sessionConflictRow, sessionInsertRow } from "./codec.ts";
 
 /**
  * PostgreSQL drizzle tables derived from the single entity definitions in
@@ -171,10 +171,10 @@ export class PostgresBackend<THKT extends PgQueryResultHKT = PgQueryResultHKT> i
   private txFor(tx: PgAsyncTransaction<THKT>): BackendTx {
     return {
       upsertSession: (meta, inheritedEventCount, incarnation) =>
-      this.upsertSession(tx, meta, inheritedEventCount, incarnation),
-      rewriteSessionHeader: (meta, inheritedEventCount) =>
-        this.rewriteSessionHeader(tx, meta, inheritedEventCount),
+        this.upsertSession(tx, meta, inheritedEventCount, incarnation),
+      hasSession: (id) => this.hasSession(tx, id),
       getHead: (id) => this.getHead(tx, id),
+      getBridgePrefix: (id, endSeq) => this.getBridgePrefix(tx, id, endSeq),
       insertEvents: (events) => this.insertEvents(tx, events),
       insertBridges: (rows) => this.insertBridges(tx, rows),
       updateHead: (id, headEventId, headSequence) =>
@@ -215,16 +215,27 @@ export class PostgresBackend<THKT extends PgQueryResultHKT = PgQueryResultHKT> i
       .execute();
   }
 
-  private async rewriteSessionHeader(
-    exec: PgAsyncDatabase<THKT>,
-    meta: SessionHeader,
-    inheritedEventCount: number,
-  ): Promise<void> {
-    await exec
-      .update(pgSessions)
-      .set(sessionRewriteRow(meta, inheritedEventCount))
-      .where(eq(pgSessions.fSessionId, meta.id))
+  private async hasSession(exec: PgAsyncDatabase<THKT>, id: SessionId): Promise<boolean> {
+    const rows = await exec
+      .select({ fSessionId: pgSessions.fSessionId })
+      .from(pgSessions)
+      .where(eq(pgSessions.fSessionId, id))
       .execute();
+    return rows.length > 0;
+  }
+
+  private async getBridgePrefix(
+    exec: PgAsyncDatabase<THKT>,
+    id: SessionId,
+    endSeq: number,
+  ): Promise<Array<{ fEventId: string; fSequence: number }>> {
+    if (endSeq <= 0) return [];
+    return exec
+      .select({ fEventId: pgSessionEvents.fEventId, fSequence: pgSessionEvents.fSequence })
+      .from(pgSessionEvents)
+      .where(and(eq(pgSessionEvents.fSessionId, id), lt(pgSessionEvents.fSequence, endSeq)))
+      .orderBy(pgSessionEvents.fSequence)
+      .execute() as unknown as Promise<Array<{ fEventId: string; fSequence: number }>>;
   }
 
   private async getHead(

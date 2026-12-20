@@ -126,4 +126,71 @@ describe('FilesService', () => {
     const v2 = await svc.write('/s.txt', enc('two'), { kind: 'replaceIfVersion', version: v1.version })
     expect(v2.version).not.toBe(v1.version)
   })
+
+  it('deleteFile enforces version, rejects directories/missing, and returns LF basis', async () => {
+    const w = await svc.write('/del.txt', enc('line1\r\nline2\r\n'))
+    await expect(svc.deleteFile('/del.txt', { expectedVersion: 'stale' }))
+      .rejects.toMatchObject({ code: 'VERSION_CONFLICT' })
+    const out = await svc.deleteFile('/del.txt', { expectedVersion: w.version })
+    expect(out.before).toBe('line1\nline2\n')
+    await expect(svc.read('/del.txt')).rejects.toMatchObject({ code: 'NOT_FOUND' })
+    await expect(svc.deleteFile('/del.txt')).rejects.toMatchObject({ code: 'VERSION_CONFLICT' })
+
+    await svc.mkdir('/del-dir')
+    await expect(svc.deleteFile('/del-dir')).rejects.toMatchObject({ code: 'NOT_REGULAR_FILE' })
+
+    const bin = await svc.write('/del.bin', new Uint8Array([0, 1, 2, 3]))
+    const binOut = await svc.deleteFile('/del.bin', { expectedVersion: bin.version })
+    expect(binOut.before).toBeNull()
+  })
+
+  it('moveFile publishes destination, removes source, enforces guards, and rejects same target', async () => {
+    const src = await svc.write('/src.txt', enc('hello\r\nworld\r\n'))
+    await expect(svc.moveFile('/src.txt', '/src.txt')).rejects.toMatchObject({ code: 'SAME_TARGET' })
+    await expect(svc.moveFile('/src.txt', '/dst.txt', { expectedSourceVersion: 'bad' }))
+      .rejects.toMatchObject({ code: 'VERSION_CONFLICT' })
+
+    const moved = await svc.moveFile('/src.txt', '/nested/dst.txt', {
+      expectedSourceVersion: src.version,
+      expectedDestination: { kind: 'createIfAbsent' },
+      content: enc('patched\r\nworld\r\n'),
+    })
+    expect(moved.sourceDeleted).toBe(true)
+    expect(moved.sourceBefore).toBe('hello\nworld\n')
+    expect(moved.destination.operation).toBe('create')
+    expect(moved.destination.before).toBeNull()
+    expect(dec(await svc.read('/nested/dst.txt'))).toBe('patched\r\nworld\r\n')
+    await expect(svc.read('/src.txt')).rejects.toMatchObject({ code: 'NOT_FOUND' })
+
+    // Destination createIfAbsent refuses existing target without removing source
+    const src2 = await svc.write('/src2.txt', enc('keep'))
+    await expect(svc.moveFile('/src2.txt', '/nested/dst.txt', {
+      expectedSourceVersion: src2.version,
+      expectedDestination: { kind: 'createIfAbsent' },
+    })).rejects.toMatchObject({ code: 'ALREADY_EXISTS' })
+    expect(dec(await svc.read('/src2.txt'))).toBe('keep')
+
+    // Destination replaceIfVersion succeeds with current version and captures destination before
+    const dstInfo = await svc.info('/nested/dst.txt')
+    const replaced = await svc.moveFile('/src2.txt', '/nested/dst.txt', {
+      expectedSourceVersion: src2.version,
+      expectedDestination: { kind: 'replaceIfVersion', version: dstInfo!.version! },
+    })
+    expect(replaced.sourceDeleted).toBe(true)
+    expect(replaced.destination.operation).toBe('replace')
+    expect(replaced.destination.before).toBe('patched\nworld\n')
+    expect(dec(await svc.read('/nested/dst.txt'))).toBe('keep')
+  })
+
+  it('moveFile handles opposite concurrent moves without deadlock', async () => {
+    await svc.write('/a.txt', enc('A'))
+    await svc.write('/b.txt', enc('B'))
+    const results = await Promise.allSettled([
+      svc.moveFile('/a.txt', '/b.txt'),
+      svc.moveFile('/b.txt', '/a.txt'),
+    ])
+    // Both serialize cleanly in lexical lock order; neither deadlocks.
+    expect(results.every((r) => r.status === 'fulfilled' || r.status === 'rejected')).toBe(true)
+    expect(results.some((r) => r.status === 'fulfilled')).toBe(true)
+  })
 })

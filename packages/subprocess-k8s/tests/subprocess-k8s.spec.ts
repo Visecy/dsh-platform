@@ -226,7 +226,7 @@ describe('SubprocessK8s', () => {
   })
 
   it('spawnTerminal echoes input', async () => {
-    const t = await sub.spawnTerminal({ argv: ['bash', '--noprofile', '--norc', '-i'], cwd: root, rows: 24, cols: 80, graceMs: 500 })
+    const t = await sub.spawnTerminal({ argv: ['bash', '--noprofile', '--norc', '-i'], cwd: root, rows: 24, cols: 80, graceMs: 500, terminalType: 'xterm-256color' })
     await t.write('echo tty-ok\n')
     const deadline = Date.now() + 4000
     let saw = false
@@ -245,7 +245,7 @@ describe('SubprocessK8s', () => {
   it('terminal handles implement the full 0.2.1 handle seam (resize / inspectActivity / control)', async () => {
     // The terminal wrapper calls handle.resize on attach and handle.inspectActivity
     // for retention; missing members surface as runtime errors in the panel.
-    const t = await sub.spawnTerminal({ argv: ['/bin/sh', '-c', 'sleep 5'], cwd: root, rows: 24, cols: 80, graceMs: 500 })
+    const t = await sub.spawnTerminal({ argv: ['/bin/sh', '-c', 'sleep 5'], cwd: root, rows: 24, cols: 80, graceMs: 500, terminalType: 'xterm-256color' })
     expect(typeof t.resize).toBe('function')
     expect(typeof t.inspectActivity).toBe('function')
     await t.resize(100, 30) // live PTY: ioctl must succeed
@@ -276,7 +276,7 @@ describe('SubprocessK8s', () => {
     const shell = await sub.resolveExecutable('/bin/sh')
     expect(shell).toContain('/sh')
 
-    const t = await sub.spawnTerminal({ argv: ['/bin/sh', '-c', 'pwd'], cwd: '/workspaces', rows: 24, cols: 80, graceMs: 500 })
+    const t = await sub.spawnTerminal({ argv: ['/bin/sh', '-c', 'pwd'], cwd: '/workspaces', rows: 24, cols: 80, graceMs: 500, terminalType: 'xterm-256color' })
     const chunks: Buffer[] = []
     t.output.on('data', (c: Buffer) => chunks.push(c))
     await t.done

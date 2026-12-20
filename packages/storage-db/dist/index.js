@@ -2,10 +2,15 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { createRequire } from "node:module";
-import { Storage, storageBackendServiceKey } from "@deepseek-ai/dsh-storage";
+import {
+  Storage,
+  StorageError,
+  storageBackendServiceKey
+} from "@deepseek-ai/dsh-storage";
 var require2 = createRequire(import.meta.url);
 var { DatabaseSync } = require2("node:sqlite");
 var name = "@visecy/dsh-storage-db";
+var SQLITE_BATCH_CHUNK = 500;
 var SqliteDriver = class {
   constructor(db) {
     this.db = db;
@@ -30,10 +35,29 @@ var SqliteDriver = class {
     `);
   }
   db;
+  dialect = "sqlite";
   async ensureSchema() {
   }
   async run(sql, ...params) {
     this.db.prepare(sql).run(...params);
+  }
+  async deleteBatch(unit, table, keys) {
+    if (keys.length === 0) return;
+    this.db.exec("BEGIN");
+    try {
+      for (let i = 0; i < keys.length; i += SQLITE_BATCH_CHUNK) {
+        const chunk = keys.slice(i, i + SQLITE_BATCH_CHUNK);
+        const placeholders = chunk.map(() => "?").join(", ");
+        this.db.prepare(`DELETE FROM dsh_storage_records WHERE unit = ? AND table_name = ? AND key IN (${placeholders})`).run(unit, table, ...chunk);
+      }
+      this.db.exec("COMMIT");
+    } catch (error) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+      }
+      throw error;
+    }
   }
   async get(sql, ...params) {
     return this.db.prepare(sql).get(...params);
@@ -46,6 +70,7 @@ var SqliteDriver = class {
   }
 };
 var PostgresDriver = class {
+  dialect = "postgres";
   pool;
   constructor(connectionString) {
     const { Pool } = require2("pg");
@@ -77,6 +102,13 @@ var PostgresDriver = class {
   async run(sql, ...params) {
     await this.pool.query(this.pgify(sql), params);
   }
+  async deleteBatch(unit, table, keys) {
+    if (keys.length === 0) return;
+    await this.pool.query(
+      "DELETE FROM dsh_storage_records WHERE unit = $1 AND table_name = $2 AND key = ANY($3::text[])",
+      [unit, table, [...keys]]
+    );
+  }
   async get(sql, ...params) {
     const res = await this.pool.query(this.pgify(sql), params);
     return res.rows[0];
@@ -99,11 +131,6 @@ var DbStorageBackend = class {
   driver;
   kv;
   closed = false;
-  /**
-   * Schema initialization is idempotent but not free (DDL + PRAGMA/transaction
-   * per call). Cache the in-flight/finished promise so every unit open on one
-   * backend instance reuses the first run instead of re-issuing DDL.
-   */
   schemaReady;
   ensureSchemaOnce() {
     this.schemaReady ??= Promise.resolve(this.driver.ensureSchema?.()).then(() => void 0);
@@ -116,10 +143,14 @@ var DbStorageBackend = class {
       descriptor.name
     );
     if (existing !== void 0) {
-      if (existing.version !== descriptor.version) {
-        throw new Error(`version-mismatch: unit ${descriptor.name} expected ${descriptor.version}, found ${existing.version}`);
+      const compatible = existing.version === descriptor.version || (descriptor.compatibleVersions?.includes(existing.version) ?? false);
+      if (!compatible) {
+        throw new StorageError(
+          "version-mismatch",
+          `unit ${descriptor.name} expected ${descriptor.version}, found ${existing.version}`
+        );
       }
-      return;
+      return { storedVersion: existing.version };
     }
     await this.driver.run(
       "INSERT INTO dsh_storage_units (name, version, has_global, tables_json) VALUES (?, ?, ?, ?)",
@@ -128,11 +159,37 @@ var DbStorageBackend = class {
       descriptor.hasGlobal ? 1 : 0,
       JSON.stringify(descriptor.tables)
     );
+    return { storedVersion: descriptor.version };
   }
   async openUnit(descriptor) {
-    await this.ensureUnit(descriptor);
+    if (this.closed) throw new StorageError("closed", `storage backend is closed`);
+    const { storedVersion } = await this.ensureUnit(descriptor);
+    let currentVersion = storedVersion;
+    let unitClosed = false;
+    const assertOpen = () => {
+      if (this.closed || unitClosed) {
+        throw new StorageError("closed", `unit ${descriptor.name} is closed`);
+      }
+    };
+    const assertTable = (table) => {
+      if (!descriptor.tables.includes(table)) {
+        throw new Error(`unknown table: ${table}`);
+      }
+    };
+    const stampCurrentVersion = async () => {
+      if (currentVersion === descriptor.version) return;
+      await this.driver.run(
+        "UPDATE dsh_storage_units SET version = ?, has_global = ?, tables_json = ? WHERE name = ?",
+        descriptor.version,
+        descriptor.hasGlobal ? 1 : 0,
+        JSON.stringify(descriptor.tables),
+        descriptor.name
+      );
+      currentVersion = descriptor.version;
+    };
     return {
       loadAll: async () => {
+        assertOpen();
         const records = await this.driver.all(
           "SELECT table_name, key, value_json FROM dsh_storage_records WHERE unit = ?",
           descriptor.name
@@ -154,7 +211,8 @@ var DbStorageBackend = class {
         return { tables, global };
       },
       putRecord: async (table, key, value) => {
-        if (!descriptor.tables.includes(table)) throw new Error(`unknown table: ${table}`);
+        assertOpen();
+        assertTable(table);
         await this.driver.run(
           `INSERT INTO dsh_storage_records (unit, table_name, key, value_json) VALUES (?, ?, ?, ?)
            ON CONFLICT(unit, table_name, key) DO UPDATE SET value_json = excluded.value_json`,
@@ -163,8 +221,11 @@ var DbStorageBackend = class {
           key,
           JSON.stringify(value)
         );
+        await stampCurrentVersion();
       },
       deleteRecord: async (table, key) => {
+        assertOpen();
+        assertTable(table);
         await this.driver.run(
           "DELETE FROM dsh_storage_records WHERE unit = ? AND table_name = ? AND key = ?",
           descriptor.name,
@@ -172,7 +233,15 @@ var DbStorageBackend = class {
           key
         );
       },
+      deleteRecords: async (table, keys) => {
+        assertOpen();
+        assertTable(table);
+        if (keys.length === 0) return;
+        const uniqueKeys = [...new Set(keys)];
+        await this.driver.deleteBatch(descriptor.name, table, uniqueKeys);
+      },
       setGlobal: async (value) => {
+        assertOpen();
         if (!descriptor.hasGlobal) throw new Error("unit has no global slot");
         await this.driver.run(
           `INSERT INTO dsh_storage_global (unit, value_json) VALUES (?, ?)
@@ -180,8 +249,10 @@ var DbStorageBackend = class {
           descriptor.name,
           JSON.stringify(value)
         );
+        await stampCurrentVersion();
       },
       close: async () => {
+        unitClosed = true;
       }
     };
   }

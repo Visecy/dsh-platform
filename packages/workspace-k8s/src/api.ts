@@ -13,7 +13,7 @@ interface WebRouteHandler {
   (req: IncomingMessage, res: ServerResponse): void | Promise<void>
 }
 
-interface WebServerLike {
+export interface WebServerLike {
   register(route: { kind: 'prefix' | 'exact'; path: string; handler: WebRouteHandler }): () => void
 }
 

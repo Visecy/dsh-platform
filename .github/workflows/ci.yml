@@ -57,14 +57,7 @@ jobs:
         run: pnpm -r test
 
       - name: Typecheck
-        # `pnpm -r build` type-checks sandbox-daemon (tsc --noEmit). These two are
-        # the only other packages that pass `tsc` today; the remaining published
-        # packages carry pre-existing type drift against DSH 0.2.1-rc.2, so
-        # gating them here would block every commit. Closing that drift (and then
-        # dropping this note) is follow-up work.
-        run: |
-          pnpm --filter @visecy/dsh-identity-bridge run typecheck
-          pnpm --filter @visecy/dsh-fs-k8s run typecheck
+        run: pnpm typecheck
 
   auth-smoke:
     runs-on: ubuntu-latest

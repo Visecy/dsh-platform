@@ -74,6 +74,13 @@
 import { Context, Service } from '@deepseek-ai/cordis'
 import { DomainError } from '@deepseek-ai/dsh-storage-domain'
 
+declare module '@deepseek-ai/cordis' {
+  interface Events {
+    'credentials/reference-updated'(ref: string): void
+    'credentials/record-updated'(key: string): void
+  }
+}
+
 /** The launcher's environment snapshot slot (`@deepseek-ai/dsh-launch-environment`). */
 interface LaunchEnvironmentEntry {
   value: string

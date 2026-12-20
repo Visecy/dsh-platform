@@ -17,15 +17,17 @@ whole. The peer packages it needs at import time live in `node_modules/`, which
 
 | Package | Version | Why |
 | --- | --- | --- |
-| `dsh-workspace` | 0.2.1-rc.2 | The entity + registry under test (exact bytes the deployed image loads) |
-| `dsh-storage-domain` | 0.2.1-rc.2 | The registry's `DomainFacility.open(spec)` + zod record parsing |
-| `dsh-storage` | 0.2.1-rc.2 | `UNIT_NAME_RE` / backend key helpers pulled in by the domain form |
-| `dsh-brand` | 0.2.1-rc.2 | `brandString` / `brandNumber` used by the domain specs |
-| `schemastery` | 3.18.5 | The domain form plugin `Config` declaration |
-| `cosmokit` | 1.8.6 | `schemastery` dependency |
+| `dsh-workspace` | 0.3.0-rc.4 | The entity + registry under test (exact bytes the deployed image loads) |
+| `dsh-storage-domain` | 0.3.0-rc.4 | The registry's `DomainFacility.open(spec)` + zod record parsing |
+| `dsh-storage` | 0.3.0-rc.4 | `UNIT_NAME_RE` / backend key helpers pulled in by the domain form |
+| `dsh-brand` | 0.3.0-rc.4 | `brandString` / `brandNumber` used by the domain specs |
+| `schemastery` | 3.20.1 | The domain form plugin `Config` declaration |
+| `cosmokit` | 1.10.1 | `schemastery` dependency |
 | `@standard-schema/spec` | 1.1.0 | `schemastery` dependency |
-| `zod` | 4.4.3 | Record schemas (runtime files only: no `src/`, `v3/`, `mini/`, `v4-mini/`, `.d.ts`, `.cjs`) |
-| `@deepseek-ai/cordis` | 4.0.5 | Not flattened into the fixture: the vendored bytes resolve the package's own `dependencies` entry, exactly like any other module under `packages/workspace-k8s/` |
+| `p-limit` | 7.3.3 | Bounded concurrency during header indexing (added in 0.3.0) |
+| `yocto-queue` | 1.2.2 | `p-limit` dependency |
+| `zod` | 4.6.6 | Record schemas (runtime files only: no `src/`, `v3/`, `mini/`, `v4-mini/`, `.d.ts`, `.cjs`) |
+| `@deepseek-ai/cordis` | 4.2.1 | Not flattened into the fixture: the vendored bytes resolve the package's own `dependencies` entry, exactly like any other module under `packages/workspace-k8s/` |
 
 `@deepseek-ai/dsh-invariants` is deliberately absent: upstream removed runtime
 invariant plugins and every package's `./invariant` export in the 0.2.1 line, so

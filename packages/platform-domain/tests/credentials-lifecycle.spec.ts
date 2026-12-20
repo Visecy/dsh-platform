@@ -70,8 +70,8 @@ const waitFor = async (predicate: () => boolean, what: string): Promise<void> =>
 /** Mount the backend, then the plugin body under test — the profile's order. */
 const boot = async (path: string): Promise<Booted> => {
   const ctx = new Context()
-  const backend = await ctx.plugin(storageDb as never, { type: BACKEND, path })
-  const plugin = await ctx.plugin(platformDomain as never, { backend: BACKEND })
+  const backend = await (ctx as unknown as { plugin: (p: unknown, c?: unknown) => ReturnType<Context['plugin']> }).plugin(storageDb, { type: BACKEND, path })
+  const plugin = await (ctx as unknown as { plugin: (p: unknown, c?: unknown) => ReturnType<Context['plugin']> }).plugin(platformDomain, { backend: BACKEND })
   return { ctx, backend, plugin, store: credentialsOf(ctx) }
 }
 
@@ -138,7 +138,7 @@ describe('the credential provider over the composed lifecycle', () => {
     await backend.dispose()
     await waitFor(() => ctx.get('credentials', false) === undefined, 'the provider to unload')
 
-    await ctx.plugin(storageDb as never, { type: BACKEND, path: dbPath })
+    await (ctx as unknown as { plugin: (p: unknown, c?: unknown) => ReturnType<Context['plugin']> }).plugin(storageDb, { type: BACKEND, path: dbPath })
     await waitFor(() => ctx.get('credentials', false) !== undefined, 'the provider to re-open')
 
     // Re-opened, not stale: the medium still holds the earlier credential.

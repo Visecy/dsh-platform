@@ -29,7 +29,7 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import { DirectoryPicker } from '@deepseek-ai/dsh-host-directory-picker'
+import { DirectoryPicker, type DirectoryPickerCapability } from '@deepseek-ai/dsh-host-directory-picker'
 import { WorkspacePicker, apply, name } from '../src/index.ts'
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../..')
@@ -57,7 +57,7 @@ class OfficialHostBackend extends DirectoryPicker {
   constructor(ctx: Context) {
     super(ctx)
   }
-  capability(): unknown {
+  capability(): DirectoryPickerCapability {
     return {
       kind: 'browse' as const,
       list: async () => ({ path: '/', home: '/', crumbs: [], entries: [], truncated: false }),

@@ -25,10 +25,19 @@ import { createElement, Fragment, useEffect, useState, useSyncExternalStore } fr
 import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import { getSnapshot, runStatusAction, startPolling, subscribeStatus } from './store.ts'
-import { phaseText, WORKSPACE_POLL_MS } from './panel-model.ts'
+import { phaseText, WORKSPACE_POLL_MS, type StatusAction } from './panel-model.ts'
 import type { CatalogWorkspace } from './api.ts'
 
-type Props = PropsRuntime<'conversation.view'>
+interface WorkspaceItem {
+  workspaceId: string
+  title?: string
+  sessionIds?: readonly string[]
+}
+
+type Props = PropsRuntime<'conversation.view'> & {
+  sessionId: string
+  useWorkspaces: (selector: (state: { items?: readonly WorkspaceItem[] }) => readonly WorkspaceItem[] | undefined) => readonly WorkspaceItem[] | undefined
+}
 
 const fmtDur = (ms: number): string => {
   const s = Math.max(0, Math.floor(ms / 1000))
@@ -64,11 +73,11 @@ export function WorkspaceDetailView(props: Props) {
   // surface, so this view keeps it current for its own lifetime.
   useEffect(() => startPolling(WORKSPACE_POLL_MS), [])
   const status = useSyncExternalStore(subscribeStatus, getSnapshot)
-  const workspaces = useWorkspaces((s) => s.items) ?? []
+  const workspaces = useWorkspaces((s: { items?: readonly WorkspaceItem[] }) => s.items) ?? []
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [busy, setBusy] = useState(false)
 
-  const ws = workspaces.find((w) => (w.sessionIds ?? []).includes(sessionId))
+  const ws = workspaces.find((w: WorkspaceItem) => (w.sessionIds ?? []).includes(sessionId))
   if (ws === undefined) {
     return (
       <div className="dsh-wsd">
@@ -118,7 +127,7 @@ export function WorkspaceDetailView(props: Props) {
     { key: 'deleted', label: '已删除' },
   ]
 
-  const doAction = async (action: string): Promise<void> => {
+  const doAction = async (action: StatusAction): Promise<void> => {
     setBusy(true)
     try {
       // The API addresses workspaces by the platform id (path segment), not

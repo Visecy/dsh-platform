@@ -77,6 +77,22 @@ export class RdbTracker {
   }
 
   /**
+   * Return the live write handle for a session, if this process owns it.
+   */
+  writerOf(id: SessionId): RdbWriteHandle | undefined {
+    const w = this.writers.get(id);
+    return w === null ? undefined : w;
+  }
+
+  /**
+   * Roll a failed create (e.g. fork transaction failure) back completely.
+   */
+  rollbackCreated(id: SessionId): void {
+    this.writers.delete(id);
+    this.pending.delete(id);
+  }
+
+  /**
    * Roll a failed write open back.
    * @param id - the session whose claim is dropped.
    */

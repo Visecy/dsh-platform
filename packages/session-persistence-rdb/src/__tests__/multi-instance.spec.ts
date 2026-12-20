@@ -12,10 +12,10 @@ import { afterEach, describe, expect, it } from "vitest";
 import { Context } from "@deepseek-ai/cordis";
 import {
   SESSION_FORMAT_VERSION,
-  SessionStore,
   SessionId,
   SessionSeq,
 } from "@deepseek-ai/dsh-session";
+import { SessionStore } from "@deepseek-ai/dsh-session-store";
 import type { SessionEvent } from "@deepseek-ai/dsh-session";
 import {
   SessionOwnershipLostError,

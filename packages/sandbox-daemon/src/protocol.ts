@@ -38,6 +38,49 @@ export interface WriteOutcome {
   version: string
 }
 
+export interface DeleteFileOptions {
+  expectedVersion?: string
+  maxBasisBytes?: number
+}
+
+export interface DeleteFileOutcome {
+  before: string | null
+}
+
+export interface MoveFileOptions {
+  expectedSourceVersion?: string
+  expectedDestination?: WriteIntent
+  /** Replacement content bytes to publish at dst (omitted: copy source bytes as-is). */
+  content?: Uint8Array
+  maxBasisBytes?: number
+}
+
+export interface MoveSourceFailure {
+  code: string
+  message: string
+}
+
+export type MoveFileOutcome =
+  | {
+      sourceBefore: string | null
+      destination: {
+        operation: 'create' | 'replace'
+        version: string
+        before: string | null
+      }
+      sourceDeleted: true
+    }
+  | {
+      sourceBefore: string | null
+      destination: {
+        operation: 'create' | 'replace'
+        version: string
+        before: string | null
+      }
+      sourceDeleted: false
+      sourceFailure: MoveSourceFailure
+    }
+
 export interface FilesApi {
   read(path: string, opts?: { offset?: number; maxBytes?: number }): Promise<Uint8Array>
   write(path: string, content: Uint8Array, intent?: WriteIntent): Promise<WriteOutcome>
@@ -46,6 +89,8 @@ export interface FilesApi {
   info(path: string, opts?: { follow?: boolean }): Promise<EntryInfo | undefined>
   remove(path: string): Promise<void>
   rename(src: string, dst: string): Promise<void>
+  deleteFile(path: string, opts?: DeleteFileOptions): Promise<DeleteFileOutcome>
+  moveFile(src: string, dst: string, opts?: MoveFileOptions): Promise<MoveFileOutcome>
 }
 
 // ── commands ─────────────────────────────────────────────────────────────

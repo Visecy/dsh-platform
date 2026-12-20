@@ -89,22 +89,20 @@ export interface EventRow {
  * （SQLite 单连接隐式满足；PostgreSQL 绑定到 drizzle 的事务句柄）。
  */
 export interface BackendTx {
-  /**
-   * Insert-or-replace the session's metadata row (initial head cursor).
-   * `inheritedEventCount` is the row-space fork cut, stored in `f_seed_length`
-   * only for a seeded header; ON CONFLICT the cut is preserved as stored
-   * (legacy rows keep their upstream-space cut — see `sessionConflictRow`).
-   */
+  /** Insert-or-update the session's metadata row (initial head cursor). */
   upsertSession(meta: SessionHeader, inheritedEventCount: number, incarnation: string): Promise<void>;
-  /**
-   * Overwrite an existing row's header columns INCLUDING the stored inherited
-   * cut. Reserved for the in-place format migration, which renumbers the log
-   * into presented coordinates and must move the cut with it (the ordinary
-   * {@link upsertSession} conflict update deliberately preserves the cut).
-   */
-  rewriteSessionHeader(meta: SessionHeader, inheritedEventCount: number): Promise<void>;
+  /** Whether a session row exists inside the current transaction. */
+  hasSession(id: SessionId): Promise<boolean>;
   /** Fetch the head cursor; the caller materialized the row first. */
   getHead(id: SessionId): Promise<Pick<SessionRow, "fHeadEventId" | "fHeadSequence">>;
+  /**
+   * Read the contiguous bridge prefix `[0, endSeq)` of a parent session for
+   * zero-copy fork creation, ordered by `fSequence` ascending.
+   */
+  getBridgePrefix(
+    id: SessionId,
+    endSeq: number,
+  ): Promise<Array<{ fEventId: string; fSequence: number }>>;
   /**
    * Insert event rows in ONE multi-row INSERT. Callers pass non-empty arrays;
    * the implementation may no-op on an empty input.

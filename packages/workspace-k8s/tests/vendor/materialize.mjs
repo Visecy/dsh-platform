@@ -109,6 +109,16 @@ const REQUIREMENTS = [
     needed: 'schemastery peer',
   },
   {
+    name: 'p-limit',
+    rangeFrom: { fixtureDependency: 'p-limit' },
+    needed: 'bounded concurrency during workspace header indexing (0.3.0)',
+  },
+  {
+    name: 'yocto-queue',
+    rangeFrom: { resolvedDependencyOf: { package: 'p-limit', name: 'yocto-queue' } },
+    needed: 'p-limit dependency',
+  },
+  {
     name: 'zod',
     rangeFrom: { fixtureDependency: 'zod' },
     needed: 'the record schemas parsed at the durability boundary',

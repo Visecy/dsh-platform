@@ -45,7 +45,11 @@ const fakeRegistry = (declared: string[] = []) => {
   return { registry, calls, injected }
 }
 
-const DIALOG_SLOTS = ['conversation.hero.workspace.directoryFlow', 'sidebar.workspaces.directoryFlow']
+const DIALOG_SLOTS = [
+  'conversation.hero.workspace.directoryFlow',
+  'sidebar.workspaces.directoryFlow',
+  'workspace.picker.directoryFlow',
+]
 
 describe('registerNewWorkspaceDialog', () => {
   it('fills both directory-flow holes with one dialog', () => {

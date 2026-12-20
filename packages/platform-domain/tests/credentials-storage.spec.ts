@@ -41,7 +41,7 @@ interface Booted {
 /** One control plane over `path`: real backend, real domain, real provider. */
 const boot = async (path: string): Promise<Booted> => {
   const ctx = new Context()
-  await ctx.plugin(storageDb as never, { type: BACKEND, path })
+  await (ctx as unknown as { plugin: (p: unknown, c?: unknown) => Promise<unknown> }).plugin(storageDb, { type: BACKEND, path })
   const facility = new DomainFacility(ctx, { backend: BACKEND })
   const credentials = await facility.open(credentialsDomain)
   const store = new CredentialStore(ctx, { credentials } as unknown as PlatformDomains)

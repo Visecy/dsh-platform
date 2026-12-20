@@ -40,21 +40,24 @@ export const SCHEMA_VERSION = 1;
 export const SESSION_PERSISTENCE_SQLITE_APPLICATION_ID = 0x44534850;
 
 /**
- * `t_events.f_encoding` for a regular row: JSON text. Future compression would
- * switch this per row.
+ * `t_events.f_encoding` for a regular JSON row.
  */
 export const EVENT_ENCODING = "json";
 
 /**
- * `t_events.f_encoding` for a row whose event envelope marked
- * `ignorable: true`. The marker is part of the event envelope (the JSONL
- * backend writes it on the record line), so the RDB schema keeps it in the
- * encoding column — `f_data` stays the bare payload. The read path restores the
- * marker on the released row it synthesizes; without it, a persisted
- * unknown-type event would read back as REQUIRED and the format codecs would
- * refuse the whole log.
+ * `t_events.f_encoding` for an ignorable JSON row.
  */
 export const IGNORABLE_EVENT_ENCODING = "json-ignorable";
+
+/**
+ * `t_events.f_encoding` for a zstd-compressed (base64) JSON row.
+ */
+export const ZSTD_EVENT_ENCODING = "zstd";
+
+/**
+ * `t_events.f_encoding` for an ignorable zstd-compressed (base64) JSON row.
+ */
+export const ZSTD_IGNORABLE_EVENT_ENCODING = "zstd-ignorable";
 
 /**
  * SQLite drizzle tables derived from the single entity definitions in
@@ -150,11 +153,12 @@ export function eventDimensions(event: SessionEvent): {
     case "tool/call":
       return { role: "function", name: event.data.name, actionId: event.data.callId };
     case "tool/result": {
-      // Current-format events always carry the wrapped message; the defensive
-      // read keeps classification from throwing on a malformed batch (which the
-      // storage contract refuses on read regardless).
       const block = event.data.message?.content[0];
-      return { role: "function", name: "", actionId: block?.toolCallId ?? "" };
+      const actionId =
+        block !== undefined && "toolCallId" in block && typeof block.toolCallId === "string"
+          ? block.toolCallId
+          : "";
+      return { role: "function", name: "", actionId };
     }
     default:
       return { role: "", name: "", actionId: "" };

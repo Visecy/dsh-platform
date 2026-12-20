@@ -13,6 +13,7 @@
   "scripts": {
     "test": "vitest run",
     "build": "tsc --noEmit",
+    "typecheck": "tsc --noEmit",
     "dev": "node src/main.ts"
   },
   "devDependencies": {

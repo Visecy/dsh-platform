@@ -1,4 +1,5 @@
 import { createRequire } from "node:module";
-const require = createRequire(import.meta.url);
-const mod = require("node:sqlite") as typeof import("node:sqlite");
-export const DatabaseSync = mod.DatabaseSync;
+
+const sqlite = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
+export const { DatabaseSync, StatementSync } = sqlite;
+export default sqlite;

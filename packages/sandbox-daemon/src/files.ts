@@ -2,18 +2,19 @@
  * FilesService: the sandbox filesystem under a fixed root.
  * Atomic writes (staging + rename), content-version tokens (sha256),
  * createIfAbsent (hard-link semantics) and replaceIfVersion (CAS) intents,
- * per-target serialization, and root confinement (no traversal).
+ * per-target and ordered multi-target serialization, and root confinement
+ * (no traversal).
  */
 import {
   createHash,
   randomBytes,
 } from 'node:crypto'
+import type { Stats } from 'node:fs'
 import {
   link,
   lstat,
   mkdir,
   open,
-  opendir,
   readFile,
   readdir,
   rename as fsRename,
@@ -22,7 +23,18 @@ import {
   writeFile,
 } from 'node:fs/promises'
 import { dirname, join, relative, resolve, sep } from 'node:path'
-import type { DirEntry, EntryInfo, FileType, FilesApi, WriteIntent, WriteOutcome } from './protocol.ts'
+import type {
+  DeleteFileOptions,
+  DeleteFileOutcome,
+  DirEntry,
+  EntryInfo,
+  FileType,
+  FilesApi,
+  MoveFileOptions,
+  MoveFileOutcome,
+  WriteIntent,
+  WriteOutcome,
+} from './protocol.ts'
 
 export type FilesErrorCode =
   | 'NOT_FOUND'
@@ -31,6 +43,8 @@ export type FilesErrorCode =
   | 'OUT_OF_ROOT'
   | 'NOT_DIRECTORY'
   | 'NOT_REGULAR_FILE'
+  | 'SAME_TARGET'
+  | 'PERMISSION_DENIED'
   | 'IO_ERROR'
 
 export class FilesError extends Error {
@@ -41,15 +55,41 @@ export class FilesError extends Error {
   }
 }
 
-/** Serialize (and serialize) mutations per canonical relative path. */
+const DEFAULT_MAX_BASIS_BYTES = 10 * 1024 * 1024
+
+/** Serialize mutations per canonical path, acquiring multi-key locks in lexical order to avoid deadlocks. */
 class MutationLocks {
-  private chains = new Map<string, Promise<unknown>>()
+  private chains = new Map<string, Promise<void>>()
 
   run<T>(key: string, fn: () => Promise<T>): Promise<T> {
-    const prev = this.chains.get(key) ?? Promise.resolve()
-    const next = prev.then(fn, fn)
-    this.chains.set(key, next.catch(() => undefined))
-    return next
+    return this.runOrdered([key], fn)
+  }
+
+  runOrdered<T>(keys: readonly string[], fn: () => Promise<T>): Promise<T> {
+    const ordered = [...new Set(keys)].sort()
+    const acquire = async (index: number): Promise<T> => {
+      const key = ordered[index]
+      if (key === undefined) return fn()
+      const prev = this.chains.get(key) ?? Promise.resolve()
+      const run = prev.then(() => acquire(index + 1))
+      const tail = run.then(() => undefined, () => undefined)
+      this.chains.set(key, tail)
+      try {
+        return await run
+      } finally {
+        if (this.chains.get(key) === tail) this.chains.delete(key)
+      }
+    }
+    return acquire(0)
+  }
+}
+
+function decodeBasis(bytes: Uint8Array): string | null {
+  if (bytes.includes(0)) return null
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes).replaceAll('\r\n', '\n')
+  } catch {
+    return null
   }
 }
 
@@ -63,7 +103,7 @@ export class FilesService implements FilesApi {
 
   // ── path confinement ───────────────────────────────────────────────────
 
-  /** Canonical in-root relative path, or throws OUT_OF_ROOT. */
+  /** Canonical in-root absolute path, or throws OUT_OF_ROOT. */
   private confine(path: string): string {
     const abs = resolve(join(this.root, path))
     if (abs !== this.root && !abs.startsWith(this.root + sep)) {
@@ -118,47 +158,8 @@ export class FilesService implements FilesApi {
 
   async write(path: string, content: Uint8Array, intent?: WriteIntent): Promise<WriteOutcome> {
     const key = this.confine(path)
-    return this.locks.run(path, async () => {
-      const staging = join(dirname(key), `.dsh-staging-${randomBytes(6).toString('hex')}`)
-      try {
-        await mkdir(dirname(key), { recursive: true })
-        await writeFile(staging, content, { mode: 0o600 })
-
-        if (intent?.kind === 'createIfAbsent') {
-          try {
-            await link(staging, key) // atomic, fails if target exists
-          } catch (e) {
-            if ((e as NodeJS.ErrnoException).code === 'EEXIST') {
-              throw new FilesError('ALREADY_EXISTS', `already exists: ${path}`)
-            }
-            throw e
-          }
-        } else if (intent?.kind === 'replaceIfVersion') {
-          let current: string
-          try {
-            current = await this.versionOf(key)
-          } catch {
-            throw new FilesError('NOT_FOUND', `no such file: ${path}`)
-          }
-          if (current !== intent.version) {
-            throw new FilesError('VERSION_CONFLICT', `stale version for ${path}`)
-          }
-          await fsRename(staging, key)
-        } else {
-          // plain write: replace or create, atomically
-          const existed = await this.exists(key)
-          await fsRename(staging, key)
-          return { operation: existed ? 'replace' : 'create', version: await this.versionOf(key) }
-        }
-      } catch (e) {
-        await rm(staging, { force: true }).catch(() => undefined)
-        if (e instanceof FilesError) throw e
-        if ((e as NodeJS.ErrnoException).code === 'ENOENT') {
-          throw new FilesError('NOT_FOUND', `no such file: ${path}`)
-        }
-        throw new FilesError('IO_ERROR', String(e))
-      }
-      return { operation: intent?.kind === 'createIfAbsent' ? 'create' : 'replace', version: await this.versionOf(key) }
+    return this.locks.run(key, async () => {
+      return this.publishLocked(key, path, content, intent)
     })
   }
 
@@ -254,25 +255,226 @@ export class FilesService implements FilesApi {
     }
   }
 
-  private async exists(abs: string): Promise<boolean> {
+  /**
+   * Guarded single-file delete (DSH 0.3 `FileSystem.deleteFile` contract).
+   * Missing or stale target rejects with `VERSION_CONFLICT` (`FS_STALE_VERSION`);
+   * non-regular targets (directories, etc.) reject with `NOT_REGULAR_FILE`.
+   */
+  async deleteFile(path: string, opts?: DeleteFileOptions): Promise<DeleteFileOutcome> {
+    const abs = this.confine(path)
+    const maxBasisBytes = opts?.maxBasisBytes ?? DEFAULT_MAX_BASIS_BYTES
+    return this.locks.run(abs, async () => {
+      const st = await this.statOrNull(abs)
+      if (st === null) {
+        throw new FilesError('VERSION_CONFLICT', `cannot delete "${path}": file changed since it was read`)
+      }
+      if (!st.isFile()) {
+        throw new FilesError('NOT_REGULAR_FILE', `cannot delete "${path}": not a regular file`)
+      }
+      if (opts?.expectedVersion !== undefined) {
+        const current = await this.versionOf(abs)
+        if (current !== opts.expectedVersion) {
+          throw new FilesError('VERSION_CONFLICT', `cannot delete "${path}": file changed since it was read`)
+        }
+      }
+      const before = await this.readBasis(abs, maxBasisBytes)
+      try {
+        await rm(abs)
+      } catch (e) {
+        const code = (e as NodeJS.ErrnoException).code
+        if (code === 'EACCES' || code === 'EPERM') {
+          throw new FilesError('PERMISSION_DENIED', `cannot delete "${path}": ${(e as Error).message}`)
+        }
+        throw new FilesError('IO_ERROR', `cannot delete "${path}": ${(e as Error).message}`)
+      }
+      return { before }
+    })
+  }
+
+  /**
+   * Dual-locked guarded file move (DSH 0.3 `FileSystem.moveFile` contract).
+   * Locks both source and destination in canonical lexical order, validates
+   * both guards before modifying either path, publishes destination (preserving
+   * source mode), then unlinks source. If source removal fails after destination
+   * publication, the destination stays published and `sourceDeleted: false` is
+   * returned with `sourceFailure`.
+   */
+  async moveFile(src: string, dst: string, opts?: MoveFileOptions): Promise<MoveFileOutcome> {
+    const absSrc = this.confine(src)
+    const absDst = this.confine(dst)
+    if (absSrc === absDst) {
+      throw new FilesError('SAME_TARGET', `cannot move "${src}" to itself`)
+    }
+    const maxBasisBytes = opts?.maxBasisBytes ?? DEFAULT_MAX_BASIS_BYTES
+    return this.locks.runOrdered([absSrc, absDst], async () => {
+      const srcStat = await this.statOrNull(absSrc)
+      if (srcStat === null) {
+        throw new FilesError('VERSION_CONFLICT', `cannot move "${src}": file changed since it was read`)
+      }
+      if (!srcStat.isFile()) {
+        throw new FilesError('NOT_REGULAR_FILE', `cannot move "${src}": not a regular file`)
+      }
+      if (opts?.expectedSourceVersion !== undefined) {
+        const currentSrc = await this.versionOf(absSrc)
+        if (currentSrc !== opts.expectedSourceVersion) {
+          throw new FilesError('VERSION_CONFLICT', `cannot move "${src}": file changed since it was read`)
+        }
+      }
+
+      const dstStat = await this.statOrNull(absDst)
+      if (dstStat !== null && !dstStat.isFile()) {
+        throw new FilesError('NOT_REGULAR_FILE', `cannot write "${dst}": not a regular file`)
+      }
+      if (opts?.expectedDestination?.kind === 'createIfAbsent' && dstStat !== null) {
+        throw new FilesError('ALREADY_EXISTS', `already exists: ${dst}`)
+      }
+      if (opts?.expectedDestination?.kind === 'replaceIfVersion') {
+        if (dstStat === null) {
+          throw new FilesError('VERSION_CONFLICT', `cannot write "${dst}": file no longer exists`)
+        }
+        const currentDst = await this.versionOf(absDst)
+        if (currentDst !== opts.expectedDestination.version) {
+          throw new FilesError('VERSION_CONFLICT', `stale version for ${dst}`)
+        }
+      }
+
+      const sourceBefore = await this.readBasis(absSrc, maxBasisBytes)
+      const payload = opts?.content !== undefined ? opts.content : new Uint8Array(await readFile(absSrc))
+      const destBefore = dstStat !== null && payload.byteLength < maxBasisBytes
+        ? await this.readBasis(absDst, maxBasisBytes)
+        : null
+
+      const outcome = await this.publishLocked(
+        absDst,
+        dst,
+        payload,
+        opts?.expectedDestination,
+        srcStat.mode & 0o777,
+      )
+      const destination = {
+        operation: outcome.operation === 'create' ? ('create' as const) : ('replace' as const),
+        version: outcome.version,
+        before: outcome.operation === 'create' ? null : destBefore,
+      }
+
+      try {
+        await rm(absSrc)
+        return {
+          sourceBefore,
+          destination,
+          sourceDeleted: true,
+        }
+      } catch (e) {
+        const code = (e as NodeJS.ErrnoException).code
+        const mapped: FilesErrorCode = code === 'EACCES' || code === 'EPERM' ? 'PERMISSION_DENIED' : 'IO_ERROR'
+        return {
+          sourceBefore,
+          destination,
+          sourceDeleted: false,
+          sourceFailure: {
+            code: mapped,
+            message: `cannot delete "${src}": ${(e as Error).message}`,
+          },
+        }
+      }
+    })
+  }
+
+  // ── internal helpers ───────────────────────────────────────────────────
+
+  private async publishLocked(
+    key: string,
+    path: string,
+    content: Uint8Array,
+    intent?: WriteIntent,
+    modeOverride?: number,
+  ): Promise<WriteOutcome> {
+    const existing = await this.statOrNull(key)
+    if (existing !== null && !existing.isFile()) {
+      throw new FilesError('NOT_REGULAR_FILE', `cannot write "${path}": not a regular file`)
+    }
+    if (intent?.kind === 'replaceIfVersion') {
+      if (existing === null) {
+        throw new FilesError('VERSION_CONFLICT', `cannot write "${path}": file no longer exists`)
+      }
+      const current = await this.versionOf(key)
+      if (current !== intent.version) {
+        throw new FilesError('VERSION_CONFLICT', `stale version for ${path}`)
+      }
+    } else if (intent?.kind === 'createIfAbsent' && existing !== null) {
+      throw new FilesError('ALREADY_EXISTS', `already exists: ${path}`)
+    }
+
+    const mode = modeOverride ?? (existing !== null ? (existing.mode & 0o777) : 0o600)
+    const staging = join(dirname(key), `.dsh-staging-${randomBytes(6).toString('hex')}`)
     try {
-      await stat(abs)
-      return true
+      await mkdir(dirname(key), { recursive: true })
+      await writeFile(staging, content, { mode })
+
+      if (intent?.kind === 'createIfAbsent') {
+        try {
+          await link(staging, key) // atomic, fails if target exists
+        } catch (e) {
+          if ((e as NodeJS.ErrnoException).code === 'EEXIST') {
+            throw new FilesError('ALREADY_EXISTS', `already exists: ${path}`)
+          }
+          throw e
+        } finally {
+          await rm(staging, { force: true }).catch(() => undefined)
+        }
+        return { operation: 'create', version: await this.versionOf(key) }
+      }
+
+      await fsRename(staging, key)
+      return {
+        operation: existing !== null ? 'replace' : 'create',
+        version: await this.versionOf(key),
+      }
+    } catch (e) {
+      await rm(staging, { force: true }).catch(() => undefined)
+      if (e instanceof FilesError) throw e
+      const code = (e as NodeJS.ErrnoException).code
+      if (code === 'ENOENT') throw new FilesError('NOT_FOUND', `no such file: ${path}`)
+      if (code === 'EACCES' || code === 'EPERM') throw new FilesError('PERMISSION_DENIED', `permission denied: ${path}`)
+      throw new FilesError('IO_ERROR', String(e))
+    }
+  }
+
+  private async statOrNull(abs: string): Promise<Stats | null> {
+    try {
+      return await stat(abs)
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code
+      if (code === 'ENOENT' || code === 'ENOTDIR') return null
+      throw e
+    }
+  }
+
+  private async readBasis(abs: string, maxBasisBytes: number): Promise<string | null> {
+    if (maxBasisBytes <= 0) return null
+    try {
+      const st = await stat(abs)
+      if (!st.isFile() || st.size >= maxBasisBytes) return null
+      const buf = await readFile(abs)
+      if (buf.byteLength >= maxBasisBytes) return null
+      return decodeBasis(buf)
     } catch {
-      return false
+      return null
     }
   }
 
   // ── version tokens ─────────────────────────────────────────────────────
 
   private async versionOf(abs: string): Promise<string> {
-    const st = await stat(abs)
+    const st = await stat(abs, { bigint: true })
     const rel = relative(this.root, abs)
     const hash = createHash('sha256')
     hash.update(rel)
+    hash.update(String(st.ino))
     hash.update(String(st.size))
     hash.update(String(st.mode))
-    hash.update(String(st.mtimeMs))
+    hash.update(String(st.mtimeNs))
+    hash.update(String(st.ctimeNs))
     return hash.digest('hex').slice(0, 16)
   }
 }

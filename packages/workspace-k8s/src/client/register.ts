@@ -78,6 +78,7 @@ export function registerWorkspacePanel(slots: SlotRegistry, components: PanelCom
 export const DIRECTORY_FLOW_SLOTS = [
   'conversation.hero.workspace.directoryFlow',
   'sidebar.workspaces.directoryFlow',
+  'workspace.picker.directoryFlow',
 ] as const
 
 /**

@@ -81,15 +81,16 @@ describe('web profile: workspace selection after the UI decoupling', () => {
     expect(bodyOf(picker)).toMatch(/disabled:\s*true/)
   })
 
-  it('mounts the platform picker and the official browse surface exactly once each', () => {
+  it('mounts the platform picker once and leaves the built-in browse surface un-duplicated', () => {
     const all = rows(web())
     const platform = all.filter((row) => row.id === 'workspace-picker')
     const browse = all.filter((row) => row.id === 'ui-directory-picker-browse')
     expect(platform).toHaveLength(1)
-    expect(browse).toHaveLength(1)
-    // Both are `insert:` entries: they are not base-profile rows being patched.
     expect(platform[0]?.indent).toBeGreaterThan(0)
-    expect(browse[0]?.indent).toBeGreaterThan(0)
+    // In DSH 0.3.0+, `ui-directory-picker-browse` is a built-in row of
+    // `@deepseek-ai/dsh-web-app`, so the patch layer must neither disable it
+    // nor duplicate it in `insert:`.
+    expect(browse).toHaveLength(0)
   })
 
   it('keeps patching the workspace plugin rows the panel reads from', () => {

@@ -319,7 +319,7 @@ var settingsDomain = defineDomain({
     settings: domainTable(z.object({
       userId: z.string().min(1),
       namespace: z.string().min(1),
-      section: z.record(z.unknown()),
+      section: z.record(z.string(), z.unknown()),
       revision: z.number().int().nonnegative()
     }))
   }
@@ -333,7 +333,7 @@ var credentialsDomain = defineDomain({
       scope: z.string().min(1),
       id: z.string().min(1),
       kind: z.enum(["api-key", "grant"]),
-      payload: z.record(z.unknown())
+      payload: z.record(z.string(), z.unknown())
     }))
   }
 });

@@ -79,7 +79,7 @@ export const settingsDomain = defineDomain({
     }>(z.object({
       userId: z.string().min(1),
       namespace: z.string().min(1),
-      section: z.record(z.unknown()),
+      section: z.record(z.string(), z.unknown()),
       revision: z.number().int().nonnegative(),
     })),
   },
@@ -100,7 +100,7 @@ export const credentialsDomain = defineDomain({
       scope: z.string().min(1),
       id: z.string().min(1),
       kind: z.enum(['api-key', 'grant']),
-      payload: z.record(z.unknown()),
+      payload: z.record(z.string(), z.unknown()),
     })),
   },
 })

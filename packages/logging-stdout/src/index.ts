@@ -91,7 +91,7 @@ function render(message: Message): string {
 
 export function apply(ctx: Context, config: Config = {}): void {
   const threshold = RANK[config?.level ?? 'warn']
-  const root = ctx.root as Root
+  const root = ctx[Context.root] as Root
   const existing = root[SINK]
   if (existing !== undefined) {
     existing.refs += 1

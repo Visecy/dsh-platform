@@ -1,29 +1,22 @@
 # ── platform disables ───────────────────────────────────────────────────────
-# Re-verified against the 0.2.1-rc.2 composition, not assumed: every id below
-# (subprocess, bash-sandbox, permission, session-persistence-jsonl, fs-sandbox,
-# directory-picker) is still an official row of the base + web-app bundle
-# layers (`dsh --profile web --dump-default-config`), so no disable in this
-# file went stale and none had to be dropped.
+# Verified against the 0.3.0-rc.4 composition (`dsh --profile web
+# --dump-default-config`), not assumed: every id below still exists in the
+# official base + web-app bundle layers, so `--dump-config` emits zero stderr
+# warnings.
 #
-# The 0.2.0-rc.2 -> 0.2.1-rc.2 effective row delta was measured from the two
-# `--dump-default-config` outputs, not guessed: 2 rows REMOVED (`skill-badge`,
-# `tool-ralph`) and 9 ADDED (`harness-dev-context`, `remote-access`, `schedule`,
-# `tool-working-directory`, `ui-deepseek-model-label-1017`, `ui-schedule`,
-# `ui-secret-mask`, `web-deepseek-api`, `working-directory`). None of the
-# removed rows is referenced here, and all disables below still resolve.
-#
-# `ui-schedule`/`schedule` are re-added by this line (0.2.0 had no such rows):
-# they are the official automation/reminder feature, they persist through
-# `ctx.storageDomain` (routed to PostgreSQL by the `storage-domain` restatement
-# below), and they execute ordinary sessions, so they need no platform
-# adaptation. `web-runtime` gained `publicUrl` and LOST `trustedHosts` (the
-# fence moved to the `connection` row, which now reads `ctx.webStartup`); see
-# the restatements below, which are complete for the version this tree pins.
-# Two of the added rows are NOT left at their defaults: `harness-dev-context`
-# is disabled (its control-plane dev context would mislead a workspace-pod
-# agent) and `working-directory` is restated inside the execution world (its
-# launch-directory fallback is `/` on this image). Both decisions are recorded
-# with their reasons below.
+# Key 0.2.1-rc.2 -> 0.3.0-rc.4 deltas reflected here:
+#   - `authentication-token` (`@deepseek-ai/dsh-host-authentication-token`) and
+#     `remote-connection` (`@deepseek-ai/dsh-client-remote-connection`) are
+#     disabled because `@visecy/dsh-identity-bridge` now registers a native
+#     0.3.0 `AuthenticationProvider` (`ctx.connection.authentication.register`)
+#     backed by the sidecar's `X-Forwarded-User` / `X-Forwarded-Groups` headers.
+#     No launch token, no DSH cookie, and no token handoff redirect are used.
+#   - `ui-directory-picker-browse` is now a built-in row of `dsh-web-app`, so
+#     it is NO LONGER duplicated in `insert:` below.
+#   - `session-auto-resume` (`@deepseek-ai/dsh-session-auto-resume`) is mounted
+#     in `insert:` with `policy: 'ask'` / `unsettledPolicy: 'ask'` so turns
+#     interrupted by a control-plane restart can be resumed from Postgres
+#     storage without risking a crash-loop.
 - id: subprocess
   disabled: true
 - id: bash-sandbox
@@ -36,141 +29,43 @@
   disabled: true
 - id: directory-picker
   disabled: true
-# The model API key (and every other stored credential) is CONTROL-PLANE STATE,
-# not user content, and it must outlive the pod. The official row keeps its store
-# in `$DSH_HOME/.credentials.yaml`, which the chart mounts as an emptyDir and the
-# deployment restores from the image on every boot — so every pod replacement
-# wiped it and the operator re-typed the key after every upgrade. Its
-# replacement is `@visecy/dsh-platform-domain` (the `platform-domain` row in the
-# insert list below), which already opens the `platform_credentials` domain over
-# PostgreSQL and now registers the SAME service name (`credentials`): see
-# packages/platform-domain/src/credentials.ts for the seam it implements, the
-# official behaviours it reproduces, and where the model key actually lives
-# (`llm-deepseek-api-key` resolves `DEEPSEEK_API_KEY` through `ctx.credentials`,
-# and the Models page writes it through `dsh-api-settings-controller`).
-#
-# Exactly one provider may register a service name, so this disable is
-# load-bearing, not cosmetic: leaving the official row enabled fails the
-# composition loudly (two providers) instead of silently splitting the store
-# between a file and the database.
-#
-# What is deliberately NOT moved: 0.2 has no settings-PROVIDER seam at all.
-# `ctx.settings` is `SettingsForms`, the live-composition editor that persists
-# through `ctx.configEditor` into the profile patch document the Loader reads
-# from disk at boot; the old `settings.yaml` is a legacy file it imports once.
-# A durable replacement would have to reimplement that writer AND materialize
-# the document before the Loader reads it, which is not a supported seam. The
-# credential half is, and that is the half the operator was re-entering.
+# Disabled in favor of `@visecy/dsh-identity-bridge`, which implements the
+# 0.3.0 `AuthenticationProvider` seam over oauth2-proxy sidecar headers.
+# Keeping `authentication-token` enabled would mint launch-token URLs and
+# browser cookies that this deployment does not use.
+- id: authentication-token
+  disabled: true
+# Disabled because this deployment authenticates via the oauth2-proxy sidecar
+# rather than DSH's desktop remote-pairing / QR-code flow.
+- id: remote-connection
+  disabled: true
+# Durable credentials provider lives in `@visecy/dsh-platform-domain` over
+# PostgreSQL (`platform_credentials`), replacing `$DSH_HOME/.credentials.yaml`
+# which sits on an ephemeral emptyDir.
 - id: credentials
   disabled: true
-# NEW IN 0.2, and disabled on purpose: this row records each top-level turn's
-# changed files by reading workspace BYTES with host `node:fs`
-# (`dsh-workspace-changes/lib/types/capture.js` opens the absolute host path;
-# `lib/index.js` resolves it from `realpath(cwd)`). There is no `ctx.fs` seam
-# in it, so there is no way to route those reads into the workspace pod where
-# the bytes actually live: on this control plane the path is the empty
-# /workspaces/<id> anchor (readOnlyRootFilesystem, nothing durable under
-# DSH_HOME), so it would record nothing and could read a stale host copy.
-# Disabled until upstream gives it a `ctx.fs` seam. The visible cost is the
-# changed-files card under a closing assistant message (its producer is gone),
-# not a broken profile.
+# Still reads workspace bytes with host `node:fs` in 0.3.0-rc.4 (no `ctx.fs`
+# seam yet). Disabled until upstream routes workspace-changes through `ctx.fs`.
 - id: workspace-changes
   disabled: true
-# Disabled as the direct consequence of the row above: the official
-# `ui-deliverables` host half injects `workspaceChanges` (its full inject list
-# is systemPrompt, connection, sessionQuery, sessionController, workspaceFiles,
-# fs, sandboxPolicy, workspaceChanges), so with its only data source gone the
-# row can never activate and every boot reports it as a pending entry.
-#
-# Cost of the disable, read off 0.2.1-rc.2's `dsh-client-ui-deliverables`: the
-# `ui:deliverable-file-references` system-prompt section disappears, and so
-# does the authenticated "native open" RPC for presented files
-# (`registerPresentOpen` reads `ctx.workspaceChanges.summary/diff`). The
-# `present` TOOL is NOT lost — it is `@deepseek-ai/dsh-tool-present`, which
-# injects only tools/fs/sessionProjections — and the changed-files/diff card
-# was already dead with `workspace-changes` (see above).
-#
-# Both rows come back together once upstream routes those byte reads through
-# `ctx.fs`; at that point this disable and the one above are deleted.
+# Injects `workspaceChanges` (disabled above); keeping it enabled leaves a
+# permanently pending row at boot.
 - id: ui-deliverables
   disabled: true
-# The OTHER half of the same shape of defect, and the one the operator hit: the
-# settings page answered every load with
-#   gateway/internal: client api: permissionPresets/catalog failed:
-#     transport failure for /api/permissionPresets/catalog: HTTP 404
-#
-# The pairing, read off the installed 0.2.1-rc.2 composition rather than
-# guessed: the HOST row `permission` (disabled above) is
-# `@deepseek-ai/dsh-permission-presets`, whose `lib/typert.host.js` registers
-# the `permissionPresets` service and the `Remote("catalog")` method — that is
-# exactly the `/api/permissionPresets/catalog` route. The CLIENT row
-# `ui-permission` is `@deepseek-ai/dsh-client-ui-permission-presets`, whose
-# `lib/client.js` calls `ctx.remote.permissionPresets.catalog()` from the
-# Permissions row it registers on the settings page. Disabling the host and
-# leaving the client mounted is what produced the 404.
-#
-# Which side is right to drop is decided by what the presets ARE, not by which
-# edit is smaller. `permission` bundles a sandbox MODE
-# (`read-only`/`workspace-write`/`danger-full-access`) with an approval policy,
-# and the sandbox half is enforced by the host-local confinement chain
-# (`@deepseek-ai/dsh-sandbox-local`: bwrap / Landlock / Seatbelt, with
-# `workspaceRoot` on the CONTROL PLANE). This platform routes execution through
-# `@visecy/dsh-subprocess-k8s` into a per-workspace Kubernetes pod: the pod is
-# the isolation boundary, the control plane holds no workspace bytes and no
-# sandbox runner, and the row cannot even activate here — its constructor
-# throws `the mounted bash executor does not confine (no sandboxMode)` unless
-# the equally disabled `bash-sandbox` row is restored too. Restoring the host
-# half would therefore mean wrapping pod commands in a control-plane sandbox
-# that cannot see them, and offering the operator three modes that would not do
-# what they say. Dropping the client half is the honest repair: the settings
-# page loads, and no surface advertises a preset this deployment cannot
-# enforce.
-#
-# Cost of the disable, read off 0.2.1-rc.2's `dsh-client-ui-permission-presets`:
-# the Permissions row on the settings page (the new-session default preset) and
-# the `/permission` command with its current-session popup both disappear. The
-# deployment's approval policy is unaffected — it is the `approval` row's own
-# config (`DSH_PERMISSION_MODE`), which stays enabled.
-#
-# It comes back the day execution stops being pod-routed (or upstream exposes a
-# sandbox-provider seam this platform can implement over the pod), and then it
-# comes back together with the `permission` disable above.
+# The OTHER half of the disabled `permission` row: `ui-permission` calls
+# `/api/permissionPresets/catalog` on the disabled `permission` host row.
+# On this platform execution is routed by `@visecy/dsh-subprocess-k8s` into a
+# per-workspace Kubernetes pod (no host-local sandbox runner on the control
+# plane), so both halves stay disabled together.
 - id: ui-permission
   disabled: true
-# NEW IN 0.2.1, and disabled on purpose: this row appends a runtime-context
-# paragraph describing the DeepSeek Harness *implementation checkout* and the
-# Web GUI URL ("this page"/"this GUI") to every session's model context. It is
-# written for a developer running the harness from a local source tree; on this
-# deployment the agent executes in a workspace pod, so the checkout path it
-# would name is the control plane's, and the GUI URL is loopback until the
-# deployment passes `--public-url` (0.2.1's flag; the chart should forward
-# DSH_PUBLIC_ORIGIN through it). Misleading context is worse than no context,
-# so the row stays off until this platform is itself a harness dev environment.
+# Appends control-plane checkout context that would mislead a workspace-pod
+# agent.
 - id: harness-dev-context
   disabled: true
-# The web app announces this process's launch-token URL on stdout
-# (`dsh web: http://…/?token=<launchToken>`) and tries to hand the URL to a
-# desktop browser. In a container that means (a) a process-wide authentication
-# secret lands in the pod logs and (b) every boot logs a failed browser launch.
-# Neither is wanted here: the oauth2-proxy sidecar is the deployment's entry
-# point, and for a browser that reaches this process the identity-bridge row
-# below performs the launch-token handoff itself (302 -> 303) without printing
-# anything.
-#
-# A patch replaces the targeted row's WHOLE `config`, so a restatement must
-# carry every key the official row owns or the missing ones silently vanish.
-# Verified against 0.2.1-rc.2's `--dump-default-config`: the official
-# `web-runtime` row is exactly {openBrowser, printUrl, publicUrl,
-# surfaceContext}, and the four keys below are that set — complete for the
-# version pinned here. `publicUrl` (the advertised application URL, loopback
-# when unset) is new in the 0.2.1 line and replaced 0.2.0's `trustedHosts` key
-# — the Host fence now lives entirely on the `connection` row below.
-#
-# `publicUrl` also accepts `scheme://host[/prefix/]` (0.2.1 `parsePublicUrl`
-# grammar). A subpath deployment requires the reverse proxy to STRIP the prefix
-# before this process (the token exchange only answers at `/`) and to send
-# browsers to the canonical entry `<root>/`; the deploy chart derives both from
-# `oauth2Proxy.publicOrigin` — nothing else in this profile changes for it.
+# Suppress browser auto-open and startup URL logging (oauth2-proxy is the entry
+# point). Verified against 0.3.0-rc.4 `--dump-default-config`: `web-runtime`
+# owns exactly {publicUrl, surfaceContext, openBrowser, printUrl}.
 - id: web-runtime
   name: '@deepseek-ai/dsh-web-app'
   inject:
@@ -180,42 +75,8 @@
     printUrl: false
     publicUrl: !!js ctx.webStartup.publicUrl
     surfaceContext: true
-# The official ui-workspace row is ENABLED (default) again: it owns the sidebar
-# workspace/session list, the conversation hero and the `sidebar.workspaces`
-# contract. The platform no longer keeps a patched copy of that browser, so
-# there is no second registrant of the `workspace` locale namespace and nothing
-# to collide with. @visecy/dsh-workspace-k8s only ADDS a status panel on the
-# official slots (main keyed panel + sidebar.panellist entry); see
-# packages/workspace-k8s/src/client.
-# Row inventory notes (carried from the 0.1.5 upgrade, re-checked against
-# 0.2.1-rc.2 where stated):
-#  - `file-upload` (host `fileUploads` + client `fileUpload`), `resources` and
-#    `workspace-files` are LOAD-BEARING for the 0.1.5 launcher: its
-#    dsh-api-session-controller requires the `fileUploads` inject, so disabling
-#    `file-upload` leaves `session-controller` pending and fails the activation
-#    assertion. All three rows still exist in 0.2.1-rc.2 and none is disabled
-#    here; the inject dependency is still literal in 0.2.1 too
-#    (`dsh-api-session-controller`'s `fileUploads` inject), so do not add a
-#    disable for them without re-checking.
-#  - `open-in-app` / `ui-open-in-app` are safe to disable in a remote
-#    deployment (nothing injects their service); they are left enabled here so
-#    the official produced-file affordances keep working through
-#    subprocess-k8s. (`ui-sidebar-browser` is the row 0.2 disables by itself
-#    outside the desktop profile.)
-#  - `tool-str-replace-editor` has not existed since 0.1.5 and is still absent
-#    from 0.2.1-rc.2's base profile.
-# DSH 0.1.2+ (verified on 0.2.1-rc.2): dsh-client-connection runs one uniform
-# Host/Origin fence over every /api request / RPC channel / WebSocket upgrade,
-# gated on its official `trustedHosts` config. The CLI forwards --trusted-host
-# values into this row through `ctx.webStartup` (the service 0.2.0 called
-# `webRuntime`; 0.2.1 renamed it, so this row MUST inject `webStartup` or it
-# would sit pending forever); restate the row so
-# deployments can also list public authorities through DSH_TRUSTED_HOSTS
-# (comma-separated, BARE host[:port] authorities only — assertTrustedAuthority
-# rejects schemes, paths and whitespace at plugin load). The built-in
-# browser-session cookie layer is NOT bypassed: identity-bridge satisfies it
-# through the official `authenticatedUrl()` -> `authorizeIndex()` exchange, so
-# no compiled-artifact patch and no webserver fork is involved.
+# Uniform Host/Origin fence over `/api` RPC channels and WebSocket upgrades,
+# gated on `trustedHosts` (bare `host[:port]` authorities).
 - id: connection
   name: '@deepseek-ai/dsh-client-connection'
   inject:
@@ -224,31 +85,14 @@
     trustedHosts: !!js >-
       [...(process.env.DSH_TRUSTED_HOSTS ?? '').split(',').map(entry => entry.trim()).filter(Boolean),
       ...ctx.webStartup.trustedHosts]
-# NEW IN 0.2.1. This row is the deployment fallback for sessions with no
-# recorded original directory (`config.defaultDirectory ?? process.cwd()`; the
-# model-visible `tool-working-directory` on top of it can then move the cwd).
-# The image declares no WORKDIR, so `process.cwd()` on the control plane is `/`
-# — outside the execution root the workspace pod actually serves (`/workspaces`,
-# fs-k8s hostRoot / subprocess-k8s podRoot), where every derived fs/subprocess
-# path would be refused. Restate the fallback inside the execution world for the
-# same reason `bash-local` below is pinned to /workspaces.
+# Deployment fallback for sessions with no recorded original directory; pinned
+# inside the workspace execution root instead of the container's `/`.
 - id: working-directory
   config:
     defaultDirectory: '/workspaces'
 - insert:
-    # FIRST platform row on purpose: rows mount in list order, so every row
-    # mounted after this one has its warn/error output reach the pod log.
-    # Cordis's own exporter only ring-buffers in memory (nothing reads that
-    # buffer) and dsh-app-boot's keeps warn/error for its StartupError path, so
-    # before this row the composition had NO logger sink at all — a platform
-    # failure was invisible, and a "fix" that silently did nothing looked
-    # exactly like one that worked.
-    #
-    # `level` is the LEAST severe type written (error is always written);
-    # `warn` keeps a normal boot quiet while surfacing every warn/error, which
-    # is how every platform plugin reports failures. DSH_LOG_LEVEL overrides it
-    # per deployment; an unknown value falls back to `warn` instead of failing
-    # the row (a boot-time config error here would be invisible).
+    # FIRST platform row so warn/error logs from every subsequent plugin reach
+    # the pod stdout log.
     - id: logging-stdout
       name: '@visecy/dsh-logging-stdout'
       config:
@@ -256,60 +100,25 @@
           (['error','warn','info','debug'].includes(process.env.DSH_LOG_LEVEL)
           ? process.env.DSH_LOG_LEVEL
           : 'warn')
-    # identity-bridge owns the exact `/` route (official token handoff via
-    # authenticatedUrl/authorizeIndex), publishes __DSH_TRANSPORT__ so a remote
-    # browser behaves as a host, and provides ctx.dshAuth over the oauth2-proxy
-    # headers. The sidecar is the only thing that may reach this process, so
-    # those headers are trusted evidence. Do NOT add a host here: the deploy
-    # chart passes the loopback bind to `dsh web`.
-    #
-    # `publicOrigin` is an EXPLICIT override only. When it is unset (the normal
-    # deployment: the chart passes `dsh web --public-url`), the plugin takes the
-    # official advertised root from `ctx.webApp.getAdvertisedUrl()` — fed by the
-    # `web-runtime.publicUrl` restatement above — ignores the loopback fallback
-    # that service reports when no --public-url was given (keeping the
-    # reverse-proxy-aware request origin instead), and refuses to hand the
-    # launch token to an authority outside the connection row's trustedHosts.
-    # So the deployment has ONE external-origin truth: --public-url.
-    #
-    # A path in that root is the MOUNT POINT: it must equal the prefix the
-    # reverse proxy strips (see the `web-runtime` note above). A mismatch only
-    # produces a 302 to the wrong path — the authority fence still protects the
-    # launch token, and a prefix does not widen the Host/Origin trust surface.
+    # Native 0.3.0 AuthenticationProvider backed by oauth2-proxy sidecar
+    # headers (`X-Forwarded-User`, `X-Forwarded-Groups`). Also publishes
+    # `__DSH_TRANSPORT__ = { ownsHost: true }` via `webserver/index-inject` and
+    # provides `ctx.dshAuth`.
     - id: identity-bridge
       name: '@visecy/dsh-identity-bridge'
-      config:
-        publicOrigin: !!js process.env.DSH_PUBLIC_ORIGIN
+      config: {}
     - id: workspace-runtime
       name: '@visecy/dsh-workspace-k8s'
       config:
         namespace: !!js process.env.WS_NAMESPACE
-        # The daemon image must match the platform tag that built this image:
-        # the two sides share the daemon wire protocol and there is no version
-        # handshake. The deploy chart always passes WS_IMAGE; this default is the
-        # fallback for hand-rolled manifests and is kept equal to the current tag.
-        image: !!js process.env.WS_IMAGE ?? 'ghcr.io/visecy/dsh-platform/dsh-sandbox-daemon:v0.1.90'
+        image: !!js process.env.WS_IMAGE ?? 'ghcr.io/visecy/dsh-platform/dsh-sandbox-daemon:v0.2.0'
         daemonPort: 4390
         idleTimeoutMs: !!js Number(process.env.WS_IDLE_TIMEOUT_MS ?? (5 * 60 * 1000))
         graceMs: !!js Number(process.env.WS_GRACE_MS ?? (3 * 60 * 60 * 1000))
         reconcileIntervalMs: !!js Number(process.env.WS_RECONCILE_INTERVAL_MS ?? 60000)
-        # Empty string means "use the cluster's default class" -- but Kubernetes
-        # spells that by OMITTING the field (`storageClassName: ""` means "no
-        # class, static binding only", which leaves the PVC Pending forever).
-        # `|| undefined` is what turns the chart's empty-string value into an
-        # omitted field.
         storageClassName: !!js process.env.WS_STORAGE_CLASS || undefined
         storageSize: !!js process.env.WS_STORAGE_SIZE || '2Gi'
-        # Isolation escalation (runc -> gvisor -> kata); unset = cluster default.
-        # `|| undefined` so the chart's empty-string value means "not set"
-        # instead of a RuntimeClass named "".
         runtimeClassName: !!js process.env.WS_RUNTIME_CLASS || undefined
-        # Fence the unauthenticated daemon to the control plane. Opt-in: only a
-        # policy-capable CNI enforces it, and a selector that does not match the
-        # control-plane pods would make every workspace unreachable. Set
-        # WS_NETWORK_POLICY=1, and WS_CONTROL_PLANE_POD_LABELS as a JSON object
-        # when the chart's own labels (app.kubernetes.io/name=dsh-control-plane)
-        # do not apply to this deployment.
         networkPolicy:
           enabled: !!js process.env.WS_NETWORK_POLICY === '1'
           controlPlanePodLabels: !!js process.env.WS_CONTROL_PLANE_POD_LABELS
@@ -352,31 +161,21 @@
         namespace: !!js process.env.WS_NAMESPACE
         daemonPort: 4390
         hostRoot: '/workspaces'
-    # the disabled auto picker used to mount the browse UI surface via
-    # ctx.loader.create; with our workspace-picker providing the capability,
-    # mount the browse surface explicitly so the in-app workspace directory
-    # browser renders again.
-    - id: ui-directory-picker-browse
-      name: '@deepseek-ai/dsh-client-ui-directory-picker-browse'
-# The official `@deepseek-ai/dsh-workspace` persists its whole registry through
-# `ctx.storageDomain` — workspace records INCLUDING each record's `sessionIds`,
-# which is the only place the session<->workspace association exists. That
-# service is the official `dsh-storage-domain` row, whose base config is
-# `backend: json` rooted at `dshHomePath('storages')`: an emptyDir here, so the
-# registry is wiped on every pod replacement and the sidebar drops every
-# session to "Ungrouped".
-#
-# Restate the row with the backend `storage-db` already registers and provides
-# (`type: postgres` — see storage-db/src/index.ts) so the official facility
-# reaches Postgres. This MUST be a TOP-LEVEL row, not an `insert:` entry: the
-# base profile already owns `storage-domain`, and inserting the same id makes
-# the loader carry two rows for it (see the f830ddf/e06e809 history). A
-# top-level row patches the base row in place and keeps its `name`.
-#
-# ORDERING CONSTRAINT: this row must ship together with the startup reconcile
-# and the session rebind in packages/workspace-k8s. If the first boot on the DB
-# backend still lacks the /workspaces/<id> anchors, the registry writes an empty
-# association set to Postgres and `initialized: true` makes it permanent.
+    # Official 0.3.0 startup recovery for turns interrupted by a control-plane
+    # restart. Persists markers through `ctx.storageDomain` (PostgreSQL).
+    # Defaults to 'ask' for both settled and unsettled runs so operators decide
+    # which interrupted turns to continue from the Web recovery card.
+    - id: session-auto-resume
+      name: '@deepseek-ai/dsh-session-auto-resume'
+      config:
+        policy: !!js >-
+          (['resume','ask','off'].includes(process.env.DSH_AUTO_RESUME_POLICY)
+          ? process.env.DSH_AUTO_RESUME_POLICY
+          : 'ask')
+        unsettledPolicy: 'ask'
+# Route official `ctx.storageDomain` (workspace registry, schedules,
+# session-auto-resume markers) to PostgreSQL instead of ephemeral JSON under
+# DSH_HOME. Top-level row patches the base profile's `storage-domain` in place.
 - id: storage-domain
   config:
     backend: postgres

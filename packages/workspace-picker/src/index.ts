@@ -17,7 +17,7 @@
 import { Context } from '@deepseek-ai/cordis'
 import * as k8s from '@kubernetes/client-node'
 import { mkdir } from 'node:fs/promises'
-import { DirectoryPicker, DirectoryPickerError } from '@deepseek-ai/dsh-host-directory-picker'
+import { DirectoryPicker, DirectoryPickerError, type DirectoryPickerCapability } from '@deepseek-ai/dsh-host-directory-picker'
 
 export const name = '@visecy/dsh-workspace-picker'
 
@@ -63,7 +63,7 @@ export class WorkspacePicker extends DirectoryPicker {
     deleteOrphan: (workspaceId: string) => this.deleteOrphan(workspaceId),
   }
 
-  capability(): unknown {
+  capability(): DirectoryPickerCapability {
     return this.browseCapability
   }
 

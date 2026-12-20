@@ -66,7 +66,7 @@ export interface ImageReconcileResult {
 
 export class WorkspaceLifecycleManager {
   private controller: PodController
-  private opts: Required<Pick<LifecycleOptions, 'namespace' | 'image' | 'daemonPort' | 'idleTimeoutMs' | 'graceMs'>>
+  private opts: Required<Pick<LifecycleOptions, 'namespace' | 'image' | 'daemonPort' | 'idleTimeoutMs' | 'graceMs'>> & Pick<LifecycleOptions, 'runtimeClassName'>
   private onBeforeSleep: ((endpoint: string) => Promise<void>) | undefined
   private now: () => number
   private timer: Timer
@@ -87,6 +87,7 @@ export class WorkspaceLifecycleManager {
       daemonPort: opts.daemonPort ?? 4390,
       idleTimeoutMs: opts.idleTimeoutMs ?? 5 * 60 * 1000,
       graceMs: opts.graceMs ?? 3 * 60 * 60 * 1000,
+      runtimeClassName: opts.runtimeClassName,
     }
     this.now = opts.now ?? Date.now
     this.onBeforeSleep = opts.onBeforeSleep

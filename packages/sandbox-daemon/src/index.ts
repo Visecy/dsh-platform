@@ -135,6 +135,26 @@ export async function startDaemon(opts: DaemonOptions): Promise<StartedDaemon> {
         ok(res, {})
         return
       }
+      if (path === '/files/delete' && method === 'POST') {
+        const b = JSON.parse(await readBody(req))
+        const outcome = await files.deleteFile(b.path, {
+          expectedVersion: b.expectedVersion,
+          maxBasisBytes: b.maxBasisBytes,
+        })
+        ok(res, outcome)
+        return
+      }
+      if (path === '/files/move' && method === 'POST') {
+        const b = JSON.parse(await readBody(req))
+        const outcome = await files.moveFile(b.src, b.dst, {
+          expectedSourceVersion: b.expectedSourceVersion,
+          expectedDestination: b.expectedDestination as WriteIntent | undefined,
+          content: typeof b.content === 'string' ? Buffer.from(b.content, 'base64') : undefined,
+          maxBasisBytes: b.maxBasisBytes,
+        })
+        ok(res, outcome)
+        return
+      }
 
       // ── commands ─────────────────────────────────────────────────────────
       if (path === '/commands/resolve-executable' && method === 'POST') {

@@ -21,7 +21,7 @@
  */
 import { mkdir, realpath } from 'node:fs/promises'
 import type { PodController } from './k8s-client.ts'
-import type { SessionRebind, WorkspaceRegistry } from './registry.ts'
+import type { RegistryWorkspace, SessionRebind, WorkspaceRegistry } from './registry.ts'
 
 /**
  * The slice of `ctx.sessionPersistence` the rebind needs: one snapshot per
@@ -249,8 +249,8 @@ export class WorkspaceReconciler {
 
     const [knownRead, podsRead, pvcsRead] = await Promise.all([
       readOr(() => registry.list(), [] as RegistryWorkspace[]),
-      readOr(() => controller.listPods(namespace), [] as string[]),
-      readOr(() => controller.listPvcs(namespace), [] as string[]),
+      readOr(() => controller.listPods ? controller.listPods(namespace) : Promise.resolve([]), [] as string[]),
+      readOr(() => controller.listPvcs ? controller.listPvcs(namespace) : Promise.resolve([]), [] as string[]),
     ])
     const known = knownRead.value
     const pods = podsRead.value

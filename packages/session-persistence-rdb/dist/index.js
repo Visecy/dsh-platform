@@ -1,18 +1,20 @@
 // src/index.ts
+import { HarnessError } from "@deepseek-ai/dsh-error";
 import z from "@deepseek-ai/schemastery";
 import { randomUUID as randomUUID3 } from "node:crypto";
-import { Pool } from "pg";
+import { createRequire } from "node:module";
 import { drizzle as drizzlePg } from "drizzle-orm/node-postgres";
 import {
   SessionAlreadyExistsError as SessionAlreadyExistsError2,
   SessionPersistence,
   SessionPersistenceNotFoundError as SessionPersistenceNotFoundError2,
   SessionPersistenceRevision as SessionPersistenceRevision2,
-  assertVersion as assertVersion2,
+  assertVersion,
+  materializeAppendBatch as materializeAppendBatch2,
   materializeCreateHeader
 } from "@deepseek-ai/dsh-session-persistence";
 import {
-  SESSION_FORMAT_VERSION as SESSION_FORMAT_VERSION3,
+  SESSION_FORMAT_VERSION as SESSION_FORMAT_VERSION2,
   SessionLogOffset as SessionLogOffset2
 } from "@deepseek-ai/dsh-session";
 
@@ -72,70 +74,18 @@ var WriteGuard = class {
   }
 };
 
-// src/catalog.ts
-import { SESSION_FORMAT_VERSION } from "@deepseek-ai/dsh-session";
+// src/codec.ts
+import { zstdCompressSync, zstdDecompressSync } from "node:zlib";
 import {
-  createSessionFormatCatalogWithChildren,
-  historicalSessionFormatCatalog,
-  sessionFormatCatalog
-} from "@deepseek-ai/dsh-session-format-catalog";
-function catalogForSource(storedVersion, children) {
-  return storedVersion >= SESSION_FORMAT_VERSION ? sessionFormatCatalog : createSessionFormatCatalogWithChildren(children);
-}
-function prerequisiteCatalogFor(storedVersion) {
-  return storedVersion >= SESSION_FORMAT_VERSION ? sessionFormatCatalog : historicalSessionFormatCatalog;
-}
-function unavailableFact(childId, childCreatedAt) {
-  return { childId, childCreatedAt, descriptorCount: 0, descriptor: null };
-}
-function historicalChildFact(artifact) {
-  const header = artifact.header;
-  if (header.origin !== "subagent" || header.parentSession === void 0) {
-    throw new Error("catalog migration requires a subagent child with a direct parent");
-  }
-  const descriptors = artifact.events.filter(
-    (event) => event.type === "subagent/descriptor" && event.seq >= artifact.inheritedEventCount
-  );
-  const source = {
-    childId: header.id,
-    childCreatedAt: header.createdAt,
-    descriptorCount: descriptors.length,
-    descriptor: descriptors[0]?.data ?? null
-  };
-  childCatalogFact(source);
-  return source;
-}
-function factFromArtifact(artifact) {
-  try {
-    return historicalChildFact(artifact);
-  } catch {
-    return void 0;
-  }
-}
-function childCatalogFact(source) {
-  const descriptor = source.descriptor;
-  const known = descriptor !== null && typeof descriptor === "object" && !Array.isArray(descriptor) && [1, 2, 3].includes(descriptor.version);
-  if (source.descriptorCount !== 1 || !known) return;
-  const record = descriptor;
-  if (typeof record.provider !== "string") {
-    throw new Error(`session ${source.childId} has an invalid subagent descriptor provider`);
-  }
-  if (record.version !== 1 && record.mode !== "continuable" && record.mode !== "one-shot") {
-    throw new Error(`session ${source.childId} has an invalid subagent descriptor mode`);
-  }
-}
-
-// src/migrate.ts
-import {
-  sessionFormatCatalog as sessionFormatCatalog2,
-  SessionFormatUnsupportedMigrationError
-} from "@deepseek-ai/dsh-session-format-catalog";
-import { SESSION_FORMAT_VERSION as SESSION_FORMAT_VERSION2, SessionLogOffset } from "@deepseek-ai/dsh-session";
+  SESSION_FORMAT_VERSION,
+  SessionId,
+  SessionLogOffset,
+  SessionSeq
+} from "@deepseek-ai/dsh-session";
 import {
   SessionFormatUnsupportedError,
   SessionPersistenceCorruptionError,
-  assertStoredId,
-  assertVersion,
+  sessionFormatVersionRefusal,
   validateStoredEvents
 } from "@deepseek-ai/dsh-session-persistence";
 
@@ -452,6 +402,8 @@ var SCHEMA_VERSION = 1;
 var SESSION_PERSISTENCE_SQLITE_APPLICATION_ID = 1146308688;
 var EVENT_ENCODING = "json";
 var IGNORABLE_EVENT_ENCODING = "json-ignorable";
+var ZSTD_EVENT_ENCODING = "zstd";
+var ZSTD_IGNORABLE_EVENT_ENCODING = "zstd-ignorable";
 var sqliteTables = toSqliteSchema(sqliteTableDefs);
 var tPersistenceState = sqliteTables["t_persistence_state"];
 var tSessions = sqliteTables["t_sessions"];
@@ -480,20 +432,16 @@ function eventDimensions(event) {
       return { role: "function", name: event.data.name, actionId: event.data.callId };
     case "tool/result": {
       const block = event.data.message?.content[0];
-      return { role: "function", name: "", actionId: block?.toolCallId ?? "" };
+      const actionId = block !== void 0 && "toolCallId" in block && typeof block.toolCallId === "string" ? block.toolCallId : "";
+      return { role: "function", name: "", actionId };
     }
     default:
       return { role: "", name: "", actionId: "" };
   }
 }
 
-// src/log.ts
-function replaceRange(op) {
-  const start = op.start ?? op.startSeq;
-  const end = op.end ?? op.endSeq;
-  if (typeof start !== "number" || typeof end !== "number") return void 0;
-  return { start, end };
-}
+// src/codec.ts
+var ZSTD_THRESHOLD_BYTES = 1024;
 function sessionInsertRow(meta, inheritedEventCount, incarnation) {
   return {
     fSessionId: meta.id,
@@ -520,282 +468,128 @@ function sessionConflictRow(meta) {
     fDelegationDepth: meta.delegationDepth ?? null
   };
 }
-function sessionRewriteRow(meta, inheritedEventCount) {
-  return {
-    ...sessionConflictRow(meta),
-    fSeedLength: meta.isSeeded ? inheritedEventCount : null
-  };
-}
-function hasLegacyRenumbering(rows) {
-  return rows.some((row) => row.fOriginalSeq !== row.fSequence);
-}
-function storedInheritedCount(storedCut, seqRows, legacy) {
-  if (storedCut === null) return 0;
-  if (!legacy) return storedCut;
-  let count = 0;
-  for (const row of seqRows) {
-    if (row.fOriginalSeq < storedCut) count += 1;
-  }
-  return count;
-}
-function buildSeqMap(rows) {
-  const map = /* @__PURE__ */ new Map();
-  for (const row of rows) {
-    if (!map.has(row.fOriginalSeq)) map.set(row.fOriginalSeq, row.fSequence);
-  }
-  return map;
-}
-function releasedSurfaceOp(op, remap) {
-  if (op === "append") return "append";
-  if (op === null || typeof op !== "object") return op;
-  const range = replaceRange(op);
-  if (range === void 0) return op;
-  return { op: "replace", start: remap(range.start), end: remap(range.end) };
-}
-function currentSurfaceOp(op) {
-  if (op === "append") return "append";
-  if (op === null || typeof op !== "object") return op;
-  const range = replaceRange(op);
-  if (range === void 0) return op;
-  return { op: "replace", startSeq: range.start, endSeq: range.end };
-}
-function remapReleasedData(type, data, remap) {
-  if (data === null || typeof data !== "object" || Array.isArray(data)) return;
-  const record = data;
-  const remapArray = (value) => {
-    if (!Array.isArray(value)) return value;
-    return value.map((entry) => typeof entry === "number" ? remap(entry) : entry);
-  };
-  switch (type) {
-    case "compaction/summary":
-    case "compaction/prune": {
-      const range = record["shadowedRange"];
-      if (range !== null && typeof range === "object" && !Array.isArray(range)) {
-        const { start, end } = range;
-        if (typeof start === "number" && typeof end === "number") {
-          record["shadowedRange"] = { start: remap(start), end: remap(end) };
-        }
-      }
-      if (record["shadowedSeqs"] !== void 0) {
-        record["shadowedSeqs"] = remapArray(record["shadowedSeqs"]);
-      }
-      break;
-    }
-    case "session/title":
-    case "session/title-llm-request": {
-      if (record["messageSeqs"] !== void 0) {
-        record["messageSeqs"] = remapArray(record["messageSeqs"]);
-      }
-      break;
-    }
-    case "command/done": {
-      const source = record["sourceEventSeq"];
-      if (typeof source === "number") record["sourceEventSeq"] = remap(source);
-      break;
-    }
-    default:
-      break;
-  }
-}
-function rowToReleasedRow(row, remap = (seq) => seq, projectSurface = releasedSurfaceOp) {
-  const data = JSON.parse(row.fData);
-  remapReleasedData(row.fKind, data, remap);
-  const released = {
-    type: row.fKind,
-    seq: row.fSequence,
-    time: row.fCreatedAt,
-    data
-  };
-  if (row.fEncoding === IGNORABLE_EVENT_ENCODING) released.ignorable = true;
-  if (row.fSourceEventSeqs !== null) {
-    const sources = JSON.parse(row.fSourceEventSeqs).map(remap);
-    if (sources.length > 0) released.sourceEventSeqs = sources;
-  }
-  if (row.fSurfaceOp !== null) {
-    released.surfaceOp = projectSurface(JSON.parse(row.fSurfaceOp), remap);
-  }
-  return released;
-}
-function scanRows(rows, base = 0) {
-  const parsed = rows.map((row) => {
-    try {
-      JSON.parse(row.fData);
-      return true;
-    } catch {
-      return false;
-    }
-  });
-  let lastTurnEnd = -1;
-  for (let i = parsed.length - 1; i >= 0; i--) {
-    if (parsed[i] === true && rows[i]?.fKind === "turn/end") {
-      lastTurnEnd = i;
-      break;
-    }
-  }
-  const preserved = [];
-  for (let i = 0; i < rows.length; i++) {
-    const row = rows[i];
-    if (parsed[i] !== true) {
-      if (i <= lastTurnEnd)
-        throw new Error(`corrupt session log: unparsable committed event at seq ${row.fSequence}`);
-      break;
-    }
-    if (row.fSequence !== base + i) {
-      if (i <= lastTurnEnd)
-        throw new Error(
-          `corrupt session log: seq gap in committed region (expected ${base + i}, got ${row.fSequence})`
-        );
-      break;
-    }
-    preserved.push(row);
-  }
-  return preserved.length < rows.length ? { preserved, tornFrom: base + preserved.length } : { preserved };
-}
-
-// src/migrate.ts
-if (sessionFormatCatalog2.currentVersion !== SESSION_FORMAT_VERSION2) {
-  throw new Error(
-    `session-persistence-rdb: format catalog v${sessionFormatCatalog2.currentVersion} does not match Session v${SESSION_FORMAT_VERSION2}`
-  );
-}
-function physicalHeader(row, inheritedEventCount) {
-  const seeded = row.fSeedLength !== null;
-  const base = {
-    type: "session",
-    version: row.fVersion,
-    id: row.fSessionId,
-    createdAt: row.fCreatedAt,
-    delegationDepth: row.fDelegationDepth ?? 0,
-    ...row.fCwd !== null ? { cwd: row.fCwd } : {},
-    ...row.fParentSession !== null ? { parentSession: row.fParentSession } : {},
-    ...row.fOrigin !== null ? { origin: row.fOrigin } : {}
-  };
-  return row.fVersion >= 2 ? { ...base, isSeeded: seeded } : { ...base, ...seeded ? { seedLength: inheritedEventCount } : {} };
-}
-function migrationFailure(error, id, location) {
-  if (error instanceof SessionFormatUnsupportedMigrationError) {
-    return new SessionFormatUnsupportedError(
-      location === void 0 ? `${error.message} (session "${id}")` : `${error.message} (session "${id}"; raw store: ${location.path})`,
+function storedHeader(row, location) {
+  if (row.fVersion !== SESSION_FORMAT_VERSION) {
+    throw new SessionFormatUnsupportedError(
+      sessionFormatVersionRefusal(row.fSessionId, row.fVersion),
       location
     );
   }
-  if (error instanceof SessionPersistenceCorruptionError) return error;
-  if (error instanceof SessionFormatUnsupportedError) return error;
-  return new SessionPersistenceCorruptionError(
-    `session "${id}": stored log is corrupt: ${error instanceof Error ? error.message : String(error)}${location === void 0 ? "" : ` (raw store: ${location.path})`}`,
-    { cause: error }
-  );
+  const id = SessionId(row.fSessionId);
+  const isSeeded = row.fSeedLength !== null;
+  const inheritedEventCount = SessionLogOffset(row.fSeedLength ?? 0);
+  const meta = {
+    id,
+    version: row.fVersion,
+    createdAt: row.fCreatedAt,
+    isSeeded,
+    ...row.fCwd !== null ? { cwd: row.fCwd } : {},
+    ...row.fParentSession !== null ? { parentSession: SessionId(row.fParentSession) } : {},
+    ...row.fOrigin !== null ? { origin: row.fOrigin } : {},
+    ...row.fDelegationDepth !== null ? { delegationDepth: row.fDelegationDepth } : {}
+  };
+  return { meta, inheritedEventCount };
 }
-function storedHeader(row, location) {
-  const headerValue = physicalHeader(row, row.fSeedLength ?? 0);
-  let header;
-  try {
-    const classification = sessionFormatCatalog2.readHeader(headerValue);
-    if (classification.status === "unsupported") {
-      throw new SessionFormatUnsupportedError(
-        `${classification.reason} (session "${row.fSessionId}")${location === void 0 ? "" : `; raw store: ${location.path}`}`,
-        location
-      );
+function encodeEventPayload(data, ignorable) {
+  const json = JSON.stringify(data);
+  if (json.length >= ZSTD_THRESHOLD_BYTES) {
+    const compressed = zstdCompressSync(Buffer.from(json, "utf8")).toString("base64");
+    if (compressed.length < json.length) {
+      return {
+        fEncoding: ignorable ? ZSTD_IGNORABLE_EVENT_ENCODING : ZSTD_EVENT_ENCODING,
+        fData: compressed
+      };
     }
-    if (classification.status === "malformed") {
-      const reason = new Error(classification.reason);
-      throw new SessionPersistenceCorruptionError(
-        `session "${row.fSessionId}": stored header is malformed: ${classification.reason}`,
-        { cause: reason }
-      );
-    }
-    header = classification.header;
-  } catch (error) {
-    if (error instanceof SessionFormatUnsupportedError || error instanceof SessionPersistenceCorruptionError) {
-      throw error;
-    }
-    throw migrationFailure(error, row.fSessionId, location);
   }
-  const meta = header;
-  assertVersion(meta, location);
-  assertStoredId(row.fSessionId, meta);
-  return meta;
-}
-function decodeStoredLog(row, rows, location, options) {
-  const id = row.fSessionId;
-  const catalog = catalogForSource(row.fVersion, options?.childFacts ?? []);
-  const { artifact, tornFrom, legacy } = decodeArtifact(catalog, row, rows, location, {
-    recovery: "strict",
-    validation: "transformed"
-  });
-  const meta = artifact.header;
-  assertVersion(meta, location);
-  assertStoredId(row.fSessionId, meta);
-  const events2 = validateStoredEvents(
-    meta,
-    artifact.events.map((event) => event),
-    location
-  );
   return {
-    meta,
-    inheritedEventCount: SessionLogOffset(artifact.inheritedEventCount),
-    events: events2,
-    eventState: "detached",
-    ...tornFrom !== void 0 ? { tornFrom } : {},
-    legacy,
-    current: !legacy && row.fVersion === SESSION_FORMAT_VERSION2
+    fEncoding: ignorable ? IGNORABLE_EVENT_ENCODING : EVENT_ENCODING,
+    fData: json
   };
 }
-function decodePrerequisiteLog(row, rows, location) {
-  const catalog = prerequisiteCatalogFor(row.fVersion);
-  return decodeArtifact(catalog, row, rows, location, {
-    recovery: "recoverable",
-    validation: "current"
-  }).artifact;
+function decodeEventPayload(id, seq, fData, fEncoding) {
+  let rawJson;
+  let ignorable = false;
+  switch (fEncoding) {
+    case EVENT_ENCODING:
+      rawJson = fData;
+      break;
+    case IGNORABLE_EVENT_ENCODING:
+      rawJson = fData;
+      ignorable = true;
+      break;
+    case ZSTD_EVENT_ENCODING:
+      rawJson = zstdDecompressSync(Buffer.from(fData, "base64")).toString("utf8");
+      break;
+    case ZSTD_IGNORABLE_EVENT_ENCODING:
+      rawJson = zstdDecompressSync(Buffer.from(fData, "base64")).toString("utf8");
+      ignorable = true;
+      break;
+    default:
+      throw new SessionPersistenceCorruptionError(
+        `session "${id}": unknown event encoding "${fEncoding}" at seq ${seq}`,
+        {}
+      );
+  }
+  return { data: JSON.parse(rawJson), ignorable };
 }
-function decodeArtifact(catalog, row, rows, location, policy) {
-  const id = row.fSessionId;
-  let preserved;
+function decodeStoredLog(row, rows, location) {
+  const { meta, inheritedEventCount } = storedHeader(row, location);
+  const events2 = [];
+  let lastCommittedEnd = -1;
   let tornFrom;
-  try {
-    ({ preserved, tornFrom } = scanRows(rows));
-  } catch (error) {
-    throw new SessionPersistenceCorruptionError(
-      `session "${id}": ${error instanceof Error ? error.message : String(error)}`,
-      { cause: error }
-    );
+  let maxCommittedSeq = -1;
+  for (const r of rows) {
+    if (r.fKind === "turn/end") maxCommittedSeq = r.fSequence;
   }
-  const legacy = hasLegacyRenumbering(rows);
-  const inheritedEventCount = storedInheritedCount(row.fSeedLength, rows, legacy);
-  const headerValue = physicalHeader(row, inheritedEventCount);
-  let restore;
-  try {
-    restore = catalog.createRestore(headerValue, policy);
-  } catch (error) {
-    throw migrationFailure(error, id, location);
-  }
-  const remap = legacy ? buildSeqMap(rows) : void 0;
-  const remapSeq = (seq) => remap?.get(seq) ?? seq;
-  const dropPrunedChunkProvenance = legacy && !preserved.some((candidate) => candidate.fKind === "assistant/chunk");
-  const projectSurface = row.fVersion >= 3 ? currentSurfaceOp : void 0;
-  for (const candidate of preserved) {
-    let releasedRow;
-    try {
-      releasedRow = rowToReleasedRow(candidate, remapSeq, projectSurface);
-      if (dropPrunedChunkProvenance && releasedRow.type === "assistant/message" && releasedRow.sourceEventSeqs !== void 0) {
-        delete releasedRow.sourceEventSeqs;
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    if (r.fSequence !== i) {
+      if (i > maxCommittedSeq) {
+        tornFrom = i;
+        break;
       }
-    } catch (error) {
-      throw migrationFailure(error, id, location);
+      throw new SessionPersistenceCorruptionError(
+        `session "${meta.id}": sequence gap in committed log: expected seq ${i}, got ${r.fSequence}`,
+        {}
+      );
     }
     try {
-      restore.decodeRow(releasedRow);
+      const { data, ignorable } = decodeEventPayload(meta.id, r.fSequence, r.fData, r.fEncoding);
+      const event = {
+        type: r.fKind,
+        seq: SessionSeq(r.fSequence),
+        time: r.fCreatedAt,
+        data
+      };
+      if (ignorable) event.ignorable = true;
+      if (r.fSourceEventSeqs !== null) {
+        event.sourceEventSeqs = JSON.parse(r.fSourceEventSeqs).map(SessionSeq);
+      }
+      if (r.fSurfaceOp !== null) {
+        event.surfaceOp = JSON.parse(r.fSurfaceOp);
+      }
+      events2.push(event);
+      if (r.fKind === "turn/end") lastCommittedEnd = r.fSequence;
     } catch (error) {
-      throw migrationFailure(error, id, location);
+      if (r.fSequence > lastCommittedEnd && r.fSequence > maxCommittedSeq) {
+        tornFrom = r.fSequence;
+        break;
+      }
+      if (error instanceof SessionPersistenceCorruptionError) throw error;
+      throw new SessionPersistenceCorruptionError(
+        `session "${meta.id}": corrupt event at seq ${r.fSequence}`,
+        { cause: error }
+      );
     }
   }
-  let artifact;
-  try {
-    artifact = restore.finish();
-  } catch (error) {
-    throw migrationFailure(error, id, location);
-  }
-  return { artifact, ...tornFrom !== void 0 ? { tornFrom } : {}, legacy };
+  validateStoredEvents(meta, events2, location);
+  return {
+    meta,
+    inheritedEventCount,
+    events: events2,
+    eventState: "detached",
+    ...tornFrom !== void 0 ? { tornFrom } : {}
+  };
 }
 
 // src/handle.ts
@@ -1069,6 +863,20 @@ var RdbTracker = class {
     this.writers.set(id, null);
   }
   /**
+   * Return the live write handle for a session, if this process owns it.
+   */
+  writerOf(id) {
+    const w = this.writers.get(id);
+    return w === null ? void 0 : w;
+  }
+  /**
+   * Roll a failed create (e.g. fork transaction failure) back completely.
+   */
+  rollbackCreated(id) {
+    this.writers.delete(id);
+    this.pending.delete(id);
+  }
+  /**
    * Roll a failed write open back.
    * @param id - the session whose claim is dropped.
    */
@@ -1214,7 +1022,7 @@ import { statSync } from "node:fs";
 import { mkdir, open } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { and, desc, eq, gte, sql as sql3 } from "drizzle-orm";
+import { and, desc, eq, gte, lt, sql as sql3 } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-sqlite";
 var sqliteTxQueues = /* @__PURE__ */ new Map();
 function enqueueSqliteTx(path, fn) {
@@ -1368,8 +1176,9 @@ var SqliteBackend = class {
    */
   tx = {
     upsertSession: (meta, inheritedEventCount, incarnation) => this.upsertSession(meta, inheritedEventCount, incarnation),
-    rewriteSessionHeader: (meta, inheritedEventCount) => this.rewriteSessionHeader(meta, inheritedEventCount),
+    hasSession: (id) => this.hasSession(id),
     getHead: (id) => this.getHead(id),
+    getBridgePrefix: (id, endSeq) => this.getBridgePrefix(id, endSeq),
     insertEvents: (events2) => this.insertEvents(events2),
     insertBridges: (rows) => this.insertBridges(rows),
     updateHead: (id, headEventId, headSequence) => this.updateHead(id, headEventId, headSequence),
@@ -1385,8 +1194,13 @@ var SqliteBackend = class {
       set: sessionConflictRow(meta)
     }).run();
   }
-  async rewriteSessionHeader(meta, inheritedEventCount) {
-    this.db.update(tSessions).set(sessionRewriteRow(meta, inheritedEventCount)).where(eq(tSessions.fSessionId, meta.id)).run();
+  async hasSession(id) {
+    const row = this.db.select({ fSessionId: tSessions.fSessionId }).from(tSessions).where(eq(tSessions.fSessionId, id)).get();
+    return row !== void 0;
+  }
+  async getBridgePrefix(id, endSeq) {
+    if (endSeq <= 0) return [];
+    return this.db.select({ fEventId: tSessionEvents.fEventId, fSequence: tSessionEvents.fSequence }).from(tSessionEvents).where(and(eq(tSessionEvents.fSessionId, id), lt(tSessionEvents.fSequence, endSeq))).orderBy(tSessionEvents.fSequence).all();
   }
   async getHead(id) {
     const head = this.db.select({ fHeadEventId: tSessions.fHeadEventId, fHeadSequence: tSessions.fHeadSequence }).from(tSessions).where(eq(tSessions.fSessionId, id)).get();
@@ -1433,7 +1247,7 @@ var SqliteBackend = class {
 
 // src/postgres.ts
 import { randomUUID as randomUUID2 } from "node:crypto";
-import { and as and2, desc as desc2, eq as eq2, gte as gte2, sql as sql4 } from "drizzle-orm";
+import { and as and2, desc as desc2, eq as eq2, gte as gte2, lt as lt2, sql as sql4 } from "drizzle-orm";
 var pgTables = toPostgresSchema(postgresTableDefs);
 var pgPersistenceState = pgTables["t_persistence_state"];
 var pgSchemaMeta = pgTables["t_schema_meta"];
@@ -1513,8 +1327,9 @@ var PostgresBackend = class {
   txFor(tx) {
     return {
       upsertSession: (meta, inheritedEventCount, incarnation) => this.upsertSession(tx, meta, inheritedEventCount, incarnation),
-      rewriteSessionHeader: (meta, inheritedEventCount) => this.rewriteSessionHeader(tx, meta, inheritedEventCount),
+      hasSession: (id) => this.hasSession(tx, id),
       getHead: (id) => this.getHead(tx, id),
+      getBridgePrefix: (id, endSeq) => this.getBridgePrefix(tx, id, endSeq),
       insertEvents: (events2) => this.insertEvents(tx, events2),
       insertBridges: (rows) => this.insertBridges(tx, rows),
       updateHead: (id, headEventId, headSequence) => this.updateHead(tx, id, headEventId, headSequence),
@@ -1536,8 +1351,13 @@ var PostgresBackend = class {
       set: sessionConflictRow(meta)
     }).execute();
   }
-  async rewriteSessionHeader(exec, meta, inheritedEventCount) {
-    await exec.update(pgSessions).set(sessionRewriteRow(meta, inheritedEventCount)).where(eq2(pgSessions.fSessionId, meta.id)).execute();
+  async hasSession(exec, id) {
+    const rows = await exec.select({ fSessionId: pgSessions.fSessionId }).from(pgSessions).where(eq2(pgSessions.fSessionId, id)).execute();
+    return rows.length > 0;
+  }
+  async getBridgePrefix(exec, id, endSeq) {
+    if (endSeq <= 0) return [];
+    return exec.select({ fEventId: pgSessionEvents.fEventId, fSequence: pgSessionEvents.fSequence }).from(pgSessionEvents).where(and2(eq2(pgSessionEvents.fSessionId, id), lt2(pgSessionEvents.fSequence, endSeq))).orderBy(pgSessionEvents.fSequence).execute();
   }
   async getHead(exec, id) {
     const head = (await exec.select({ fHeadEventId: pgSessions.fHeadEventId, fHeadSequence: pgSessions.fHeadSequence }).from(pgSessions).where(eq2(pgSessions.fSessionId, id)).execute())[0];
@@ -1583,6 +1403,7 @@ var PostgresBackend = class {
 };
 
 // src/index.ts
+var require2 = createRequire(import.meta.url);
 var SessionPersistenceRdb = class extends SessionPersistence {
   constructor(ctx, config, injectedBackend) {
     super(ctx);
@@ -1608,50 +1429,24 @@ var SessionPersistenceRdb = class extends SessionPersistence {
       connectionString: z.string().required()
     })
   ]);
-  /**
-   * Backend label for teardown diagnostics and live-routing warnings.
-   * Intentionally shadows cordis `Service.name` (set to `'sessionPersistence'`
-   * by the base); see the JSONL backend for why this does not affect service
-   * resolution.
-   */
   name = "session-persistence-rdb";
   backend;
   storeIdentity;
   ready;
-  /**
-   * Write-authority state: the confirmed head per session (CROSS-process
-   * concurrent-writer detection). See {@link WriteGuard} for the timing
-   * contract; the in-process single-writer registry lives in the tracker.
-   */
   writeGuard = new WriteGuard();
-  /** In-process write ownership, live event routing, and open-handle teardown. */
   tracker = new RdbTracker("session-persistence-rdb");
   async init() {
     await this.backend.open();
     this.storeIdentity = this.backend.storeIdentity;
   }
-  /**
-   * Refusal diagnostics: this backend has ONE database, not an independent
-   * artifact per session, so a format refusal points at the database the
-   * instance serves rather than at a per-session file.
-   */
   locate() {
     return this.backend.location;
   }
   // --- SessionPersistence service surface ---
-  /**
-   * Create a new stored session and take its write ownership. The session is
-   * visible to this process through `stat`/`list`/`open` immediately; its
-   * database row appears on the first append or on `flush`/`close`.
-   * @param header - the immutable header to store.
-   * @param options - optional cancellation and the exact fork-inherited prefix.
-   * @returns the owned write handle.
-   * @throws {SessionAlreadyExistsError} when the id already exists.
-   */
   async create(header, options) {
     options?.signal?.throwIfAborted();
     const snapshot = materializeCreateHeader(header);
-    assertVersion2(snapshot, this.locate());
+    assertVersion(snapshot, this.locate());
     if (snapshot.isSeeded && options?.inheritedEventCount === void 0) {
       throw new Error("seeded session header requires an inherited event count");
     }
@@ -1666,39 +1461,108 @@ var SessionPersistenceRdb = class extends SessionPersistence {
       throw new SessionAlreadyExistsError2(snapshot.id);
     }
     options?.signal?.throwIfAborted();
+    const parentSource = options?.parentSource;
+    if (parentSource !== void 0) {
+      return this.createFromParentSource(snapshot, inheritedEventCount, parentSource, options?.signal);
+    }
     this.tracker.registerCreated(snapshot, inheritedEventCount);
     return this.tracker.adopt(
       new RdbSessionHandle(this, snapshot.id, snapshot, "write", {
         cursor: 0,
         materialized: false,
         inheritedEventCount,
-        // A created session has an empty log until its first append; serving
-        // that from memory keeps the resume handoff read from touching the
-        // database before anything was written.
         primed: {
           meta: snapshot,
           inheritedEventCount,
           events: [],
-          eventState: "detached",
-          legacy: false,
-          current: true
+          eventState: "detached"
         }
       })
     );
   }
   /**
-   * Open an existing stored session for `read` or single-writer `write`.
-   *
-   * A `write` open of a released-format log rewrites it into the current format
-   * (in one transaction) BEFORE ownership is granted, so every later append
-   * lands next to current-format rows.
-   * @param id - the stored session to open.
-   * @param access - `read` (no ownership) or `write` (atomic in-process claim).
-   * @param options - optional cancellation.
-   * @returns the open handle.
-   * @throws {SessionPersistenceNotFoundError} when the session does not exist.
-   * @throws {SessionAlreadyOwnedError} for `write` when ownership is taken.
+   * Create a forked session with zero-copy sharing of the parent's persisted
+   * prefix `[0, endSeq)` in `t_session_events` and durable insertion of the
+   * child's own suffix `[endSeq, events.length)` in one transaction.
    */
+  async createFromParentSource(snapshot, inheritedEventCount, parentSource, signal) {
+    const endSeq = Number(parentSource.endSeq);
+    const allEvents = materializeAppendBatch2(parentSource.events);
+    if (!Number.isSafeInteger(endSeq) || endSeq < 0 || endSeq > allEvents.length) {
+      throw new RangeError(
+        `fork endSeq (${endSeq}) must be within [0, ${allEvents.length}]`
+      );
+    }
+    const parentWriter = this.tracker.writerOf(parentSource.sessionId);
+    if (parentWriter !== void 0) {
+      await parentWriter.drainLive();
+      await parentWriter.flush({ signal });
+    }
+    signal?.throwIfAborted();
+    this.tracker.registerCreated(snapshot, inheritedEventCount);
+    try {
+      let confirmedHead = -1;
+      await this.backend.transaction(async (tx) => {
+        if (await tx.hasSession(snapshot.id)) {
+          throw new SessionAlreadyExistsError2(snapshot.id);
+        }
+        if (!await tx.hasSession(parentSource.sessionId)) {
+          throw new SessionPersistenceNotFoundError2(parentSource.sessionId);
+        }
+        const prefix = await tx.getBridgePrefix(parentSource.sessionId, endSeq);
+        if (prefix.length < endSeq || endSeq > 0 && prefix[endSeq - 1].fSequence !== endSeq - 1) {
+          throw new HarnessError(
+            `parent session "${parentSource.sessionId}" has fewer than ${endSeq} persisted events (found ${prefix.length})`,
+            "SESSION_FORK_PREFIX_NOT_PERSISTED"
+          );
+        }
+        await tx.upsertSession(snapshot, inheritedEventCount, randomUUID3());
+        if (prefix.length > 0) {
+          await tx.insertBridges(
+            prefix.map((row) => ({
+              fSessionId: snapshot.id,
+              fEventId: row.fEventId,
+              fSequence: row.fSequence
+            }))
+          );
+        }
+        const suffix = allEvents.slice(endSeq);
+        let headEventId = prefix.length > 0 ? prefix[prefix.length - 1].fEventId : "";
+        let headSequence = prefix.length - 1;
+        if (suffix.length > 0) {
+          const tail = await appendEventTail(tx, snapshot, suffix, {
+            parentId: headEventId,
+            nextSeq: endSeq
+          });
+          headEventId = tail.headEventId;
+          headSequence = tail.headSequence;
+        }
+        if (headSequence >= 0) {
+          await tx.updateHead(snapshot.id, headEventId, headSequence);
+          await tx.bumpRevision(snapshot.id);
+        }
+        confirmedHead = headSequence;
+      });
+      this.writeGuard.confirmHead(snapshot.id, confirmedHead);
+      this.tracker.materialized(snapshot.id);
+      return this.tracker.adopt(
+        new RdbSessionHandle(this, snapshot.id, snapshot, "write", {
+          cursor: allEvents.length,
+          materialized: true,
+          inheritedEventCount,
+          primed: {
+            meta: snapshot,
+            inheritedEventCount,
+            events: allEvents,
+            eventState: "detached"
+          }
+        })
+      );
+    } catch (error) {
+      this.tracker.rollbackCreated(snapshot.id);
+      throw error;
+    }
+  }
   async open(id, access, options) {
     options?.signal?.throwIfAborted();
     await this.ready;
@@ -1727,26 +1591,15 @@ var SessionPersistenceRdb = class extends SessionPersistence {
     }
     this.tracker.claimWrite(id);
     try {
-      const evidence = {};
-      let loaded = await this.loadStored(id, options?.signal, evidence);
+      const loaded = await this.loadStored(id, options?.signal);
       if (loaded === void 0) throw new SessionPersistenceNotFoundError2(id);
-      if (!loaded.current && evidence.token !== void 0) {
-        const current = childEvidenceToken(await this.backend.listChildSessions(id));
-        if (current !== evidence.token) {
-          options?.signal?.throwIfAborted();
-          const retry = await this.loadStored(id, options?.signal);
-          if (retry !== void 0) loaded = retry;
-        }
-      }
-      const stored = loaded.current ? loaded : await this.rewriteStored(loaded);
-      options?.signal?.throwIfAborted();
       return this.tracker.adopt(
-        new RdbSessionHandle(this, id, stored.meta, "write", {
-          cursor: stored.events.length,
+        new RdbSessionHandle(this, id, loaded.meta, "write", {
+          cursor: loaded.events.length,
           materialized: true,
-          inheritedEventCount: stored.inheritedEventCount,
-          ...stored.tornFrom !== void 0 ? { tornFrom: stored.tornFrom } : {},
-          primed: stored
+          inheritedEventCount: loaded.inheritedEventCount,
+          ...loaded.tornFrom !== void 0 ? { tornFrom: loaded.tornFrom } : {},
+          primed: loaded
         })
       );
     } catch (error) {
@@ -1754,75 +1607,60 @@ var SessionPersistenceRdb = class extends SessionPersistence {
       throw error;
     }
   }
-  /**
-   * Flush every active write handle in one durability barrier; see the seam
-   * contract.
-   * @returns resolution once every write handle active at the call has flushed.
-   */
   async flush() {
     await this.ready;
     await this.tracker.flushAll();
   }
-  /**
-   * Observe one stored session without reading its event log.
-   * @param id - the stored session to observe.
-   * @param options - optional cancellation.
-   * @returns the snapshot, or `undefined` when the session does not exist.
-   */
   async stat(id, options) {
     options?.signal?.throwIfAborted();
     await this.ready;
     options?.signal?.throwIfAborted();
     const pending = this.tracker.pendingOf(id);
     if (pending !== void 0) {
-      return { header: pending.header, revision: pending.revision };
+      return {
+        header: pending.header,
+        formatStatus: "current",
+        revision: pending.revision,
+        eventCount: 0
+      };
     }
     const row = await this.backend.getSession(id);
     if (row === void 0) return void 0;
-    options?.signal?.throwIfAborted();
-    return { header: storedHeader(row, this.locate()), revision: this.revisionOf(row) };
+    return this.snapshotOf(row);
   }
-  /**
-   * List every stored session visible to this process: materialized rows plus
-   * this process's created-but-unmaterialized sessions.
-   * @param options - optional cancellation.
-   * @returns one snapshot per session, in no promised order.
-   */
   async list(options) {
-    const signal = options?.signal;
-    signal?.throwIfAborted();
+    options?.signal?.throwIfAborted();
     await this.ready;
-    signal?.throwIfAborted();
-    const rows = await this.backend.listSessions();
-    signal?.throwIfAborted();
-    const snapshots = rows.map((row) => ({
-      header: storedHeader(row, this.locate()),
-      revision: this.revisionOf(row)
-    }));
-    const listed = new Set(rows.map((row) => row.fSessionId));
-    for (const [id, pending] of this.tracker.pendingEntries()) {
-      if (listed.has(id)) continue;
-      snapshots.push({ header: pending.header, revision: pending.revision });
+    options?.signal?.throwIfAborted();
+    const out = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const row of await this.backend.listSessions()) {
+      seen.add(row.fSessionId);
+      out.push(this.snapshotOf(row));
     }
-    return snapshots;
+    for (const [id, pending] of this.tracker.pendingEntries()) {
+      if (seen.has(id)) continue;
+      out.push({
+        header: pending.header,
+        formatStatus: "current",
+        revision: pending.revision,
+        eventCount: 0
+      });
+    }
+    return out;
   }
-  // --- RdbHandleStorage: the storage primitives the handles drive ---
-  /**
-   * Read one stored session's row + ordered events and decode them into the
-   * current format. Records the confirmed head (or confirmed absence) so a
-   * later append can detect another PROCESS that advanced the log.
-   *
-   * A stored version below the current one additionally collects the session's
-   * historical child evidence (see {@link collectChildFacts}): the v3→v4 edge
-   * cannot run without it, and `[]` is the mandatory declaration for a session
-   * without children. An already-current log skips discovery entirely.
-   * @param id - the stored session.
-   * @param signal - optional cancellation for the reads and the decode.
-   * @param evidence - optional out-parameter receiving the identity/revision
-   *   token of the child rows the decode used, when evidence was collected.
-   * @returns the migrated log, or `undefined` when no row exists.
-   */
-  async loadStored(id, signal, evidence) {
+  snapshotOf(row) {
+    const { meta } = storedHeader(row, this.locate());
+    return {
+      header: meta,
+      formatStatus: row.fVersion === SESSION_FORMAT_VERSION2 ? "current" : "migration-required",
+      revision: this.revisionOf(row),
+      eventCount: Math.max(0, row.fHeadSequence + 1),
+      location: this.locate()
+    };
+  }
+  // --- RdbHandleStorage implementation ---
+  async loadStored(id, signal) {
     signal?.throwIfAborted();
     await this.ready;
     signal?.throwIfAborted();
@@ -1833,110 +1671,10 @@ var SessionPersistenceRdb = class extends SessionPersistence {
     }
     const rows = await this.backend.getEventRows(id);
     signal?.throwIfAborted();
-    const childFacts = await this.collectChildFacts(row, evidence, signal);
-    signal?.throwIfAborted();
-    const log = decodeStoredLog(row, rows, this.locate(), { childFacts });
-    signal?.throwIfAborted();
-    this.writeGuard.confirmHead(id, log.events.length - 1);
+    const log = decodeStoredLog(row, rows, this.locate());
+    this.writeGuard.confirmHead(id, row.fHeadSequence);
     return log;
   }
-  /**
-   * Collect one stored parent's complete direct-child evidence for the v3→v4
-   * edge — the READ-side discovery this backend needs because the edge cannot
-   * run off the build-static catalog.
-   *
-   * Children self-register through their own `t_sessions` row
-   * (`f_parent_session` + `f_origin='subagent'`), so the query is one indexed
-   * lookup. Each child's own log is then decoded with the prerequisite-only
-   * catalog and its identity + descriptor evidence extracted. A child that
-   * cannot supply evidence degrades to an identity-only fact (the format's own
-   * sanctioned `mode: 'unknown'`) and is warned about ONCE; the parent still
-   * migrates. A child row that is gone (there is no delete API — operator
-   * action only) simply contributes nothing, so a pre-existing catalog entry
-   * survives and nothing is fabricated.
-   * @param row - the parent's stored row.
-   * @param evidence - optional out-parameter receiving the token of the child
-   *   rows read (used by a write open's re-check just before the rewrite).
-   * @param signal - optional cancellation between child reads.
-   * @returns the child facts, `[]` for a current-format row or a childless parent.
-   */
-  async collectChildFacts(row, evidence, signal) {
-    if (row.fVersion >= SESSION_FORMAT_VERSION3) return [];
-    const parentId = row.fSessionId;
-    const children = await this.backend.listChildSessions(parentId);
-    if (evidence !== void 0) evidence.token = childEvidenceToken(children);
-    const facts = [];
-    for (const child of children) {
-      signal?.throwIfAborted();
-      const rows = await this.backend.getEventRows(child.fSessionId);
-      signal?.throwIfAborted();
-      let fact;
-      let failure;
-      try {
-        fact = factFromArtifact(decodePrerequisiteLog(child, rows, this.locate()));
-      } catch (error) {
-        failure = error;
-      }
-      if (fact === void 0) {
-        this.ctx.logger.warn(
-          `session-persistence-rdb: child "${child.fSessionId}" of "${parentId}" cannot supply catalog evidence; migrating it as mode "unknown"` + (failure === void 0 ? "" : `: ${failure instanceof Error ? failure.message : String(failure)}`)
-        );
-        facts.push(unavailableFact(child.fSessionId, child.fCreatedAt));
-        continue;
-      }
-      facts.push(fact);
-    }
-    return facts;
-  }
-  /**
-   * Rewrite a released-format session log into the current format in ONE
-   * transaction: replace the header columns (including the inherited cut, which
-   * the ordinary conflict update deliberately preserves), drop the old bridge
-   * rows, insert the migrated events as identity rows, and bump the revision.
-   * The orphaned `t_events` entities of the replaced rows are left in place —
-   * like a torn-tail truncate, deletion only ever touches the session's
-   * bridge.
-   * @param log - the migrated (already decoded) released-format log.
-   * @returns the re-read current-format log.
-   */
-  async rewriteStored(log) {
-    await this.ready;
-    const { meta, inheritedEventCount, events: events2 } = log;
-    await this.backend.transaction(async (tx) => {
-      await tx.rewriteSessionHeader(meta, inheritedEventCount);
-      await tx.deleteBridgeTail(meta.id, 0);
-      if (events2.length > 0) {
-        const { headEventId, headSequence } = await appendEventTail(tx, meta, events2, {
-          parentId: "",
-          nextSeq: 0
-        });
-        await tx.updateHead(meta.id, headEventId, headSequence);
-      } else {
-        await tx.updateHead(meta.id, "", -1);
-      }
-      await tx.bumpRevision(meta.id);
-    });
-    const rewritten = await this.loadStored(meta.id);
-    if (rewritten === void 0) {
-      throw new Error(`session "${meta.id}" disappeared during its format migration`);
-    }
-    return rewritten;
-  }
-  /**
-   * Durably append one validated batch to a session's tail in ONE transaction:
-   * materialize the header row (if the session is new) and insert every event
-   * plus its bridge row, or roll back entirely.
-   *
-   * {@link WriteGuard.assertNoConcurrentWriter} rejects a second PROCESS's
-   * writer before any row lands: each backend instance keeps its own cursor and
-   * would otherwise append through a stale view of the log. SQLite additionally
-   * acquires the write lock up front (`BEGIN IMMEDIATE`, queued behind
-   * `busy_timeout`); PostgreSQL relies on the transaction's row locks and the
-   * `UNIQUE (f_session_id, f_sequence)` constraint.
-   * @param meta - the session's current-format header.
-   * @param inheritedEventCount - its exact inherited cut.
-   * @param events - the contiguous batch to persist, in seq order.
-   */
   async appendBatch(meta, inheritedEventCount, events2) {
     await this.ready;
     if (events2.length === 0) return;
@@ -1955,29 +1693,12 @@ var SessionPersistenceRdb = class extends SessionPersistence {
     });
     this.writeGuard.confirmHead(meta.id, confirmedHead);
   }
-  /**
-   * Durably materialize a header-only session: create the `t_sessions` row (in
-   * one transaction) WITHOUT any event row. Row existence IS the
-   * materialization signal, so there is no head-cursor advance and no revision
-   * bump.
-   * @param meta - the session's current-format header.
-   * @param inheritedEventCount - its exact inherited cut.
-   */
   async materializeHeader(meta, inheritedEventCount) {
     await this.ready;
     await this.backend.transaction(async (tx) => {
       await tx.upsertSession(meta, inheritedEventCount, randomUUID3());
     });
   }
-  /**
-   * Durably drop a never-committed torn tail: DELETE the bridge rows from
-   * `from`, rewind the head cursor to the last surviving event, and bump the
-   * revision once. Called by a write handle immediately before its first new
-   * append (the seam's "a torn tail is truncated by the write path before its
-   * first append").
-   * @param meta - the session's current-format header.
-   * @param from - the presented seq the tail starts at.
-   */
   async truncateTornTail(meta, from) {
     await this.ready;
     await this.backend.transaction(async (tx) => {
@@ -1989,28 +1710,21 @@ var SessionPersistenceRdb = class extends SessionPersistence {
     const row = await this.backend.getSession(meta.id);
     this.writeGuard.confirmHead(meta.id, row?.fHeadSequence ?? -1);
   }
-  /** Whether this process still tracks a created-but-unmaterialized session. */
   hasPending(id) {
     return this.tracker.hasPending(id);
   }
-  /** Drop a session's in-process pending entry once it reached durable storage. */
   markMaterialized(id) {
     this.tracker.materialized(id);
   }
-  /** Release one handle's in-process bookkeeping on close. */
   releaseHandle(handle, materialized) {
     this.tracker.release(handle, materialized);
   }
-  /** Source-qualified revision token for one stored row. */
   revisionOf(row) {
     return SessionPersistenceRevision2(
       `${this.storeIdentity}:incarnation:${row.fIncarnation}:revision:${row.fRevision}`
     );
   }
 };
-function childEvidenceToken(children) {
-  return children.map((child) => `${child.fSessionId}:${child.fIncarnation}:${child.fRevision}`).join("|");
-}
 function createBackend(config) {
   if (config.type === "sqlite") {
     return new SqliteBackend({
@@ -2019,6 +1733,7 @@ function createBackend(config) {
       busyTimeout: config.busyTimeout ?? DEFAULT_BUSY_TIMEOUT_MS
     });
   }
+  const { Pool } = require2("pg");
   const pool = new Pool({ connectionString: config.connectionString });
   pool.on("error", () => {
   });
@@ -2032,11 +1747,10 @@ function createBackend(config) {
   return new PostgresBackend(db, { identityBase, close: () => pool.end() });
 }
 function surfaceBindings(event) {
-  const se = event;
-  const sourceSeqs = se.sourceEventSeqs;
+  const sourceSeqs = event.sourceEventSeqs;
   return [
     sourceSeqs !== void 0 && sourceSeqs.length > 0 ? JSON.stringify(sourceSeqs) : null,
-    se.surfaceOp !== void 0 ? JSON.stringify(se.surfaceOp) : null
+    event.surfaceOp !== void 0 ? JSON.stringify(event.surfaceOp) : null
   ];
 }
 async function appendEventTail(tx, meta, events2, anchor) {
@@ -2053,6 +1767,7 @@ async function appendEventTail(tx, meta, events2, anchor) {
     const eventId = randomUUID3();
     const { role, name, actionId } = eventDimensions(event);
     const [surfaceSeqs, surfaceOp] = surfaceBindings(event);
+    const { fEncoding, fData } = encodeEventPayload(event.data, event.ignorable === true);
     eventRows.push({
       fEventId: eventId,
       fParentId: parentId,
@@ -2060,8 +1775,8 @@ async function appendEventTail(tx, meta, events2, anchor) {
       fRole: role,
       fName: name,
       fActionId: actionId,
-      fEncoding: event.ignorable === true ? IGNORABLE_EVENT_ENCODING : EVENT_ENCODING,
-      fData: JSON.stringify(event.data),
+      fEncoding,
+      fData,
       fCreatedAt: event.time,
       fOriginalSeq: event.seq,
       fSourceEventSeqs: surfaceSeqs,

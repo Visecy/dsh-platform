@@ -1,5 +1,6 @@
 window.__ModuleLoader__.load({ id: "@visecy/dsh-workspace-k8s", factory: (require) => {
 var module = { exports: {} }; var exports = module.exports;
+"use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
 var __getOwnPropNames = Object.getOwnPropertyNames;
@@ -139,7 +140,8 @@ function registerWorkspacePanel(slots, components) {
 }
 var DIRECTORY_FLOW_SLOTS = [
   "conversation.hero.workspace.directoryFlow",
-  "sidebar.workspaces.directoryFlow"
+  "sidebar.workspaces.directoryFlow",
+  "workspace.picker.directoryFlow"
 ];
 function registerNewWorkspaceDialog(slots, component, injected) {
   for (const name of DIRECTORY_FLOW_SLOTS) {

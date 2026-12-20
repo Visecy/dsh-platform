@@ -14,6 +14,34 @@ export class DaemonError extends Error {
   }
 }
 
+export type DaemonWriteIntent =
+  | { kind: 'createIfAbsent' }
+  | { kind: 'replaceIfVersion'; version: string }
+
+export type DaemonMoveOutcome =
+  | {
+      sourceBefore: string | null
+      destination: {
+        operation: 'create' | 'replace'
+        version: string
+        before: string | null
+      }
+      sourceDeleted: true
+    }
+  | {
+      sourceBefore: string | null
+      destination: {
+        operation: 'create' | 'replace'
+        version: string
+        before: string | null
+      }
+      sourceDeleted: false
+      sourceFailure: {
+        code: string
+        message: string
+      }
+    }
+
 /**
  * Files client. Every method accepts an optional per-call daemon endpoint so a
  * provider can route to per-workspace pods; the configured baseUrl is used when
@@ -31,7 +59,12 @@ export class DaemonFilesClient {
     return Buffer.from(data.bytes as string, 'base64')
   }
 
-  async write(path: string, content: Uint8Array, intent?: { kind: 'createIfAbsent' } | { kind: 'replaceIfVersion'; version: string }, endpoint?: string): Promise<{ operation: 'create' | 'replace'; version: string }> {
+  async write(
+    path: string,
+    content: Uint8Array,
+    intent?: DaemonWriteIntent,
+    endpoint?: string,
+  ): Promise<{ operation: 'create' | 'replace'; version: string }> {
     const data = await this.post('/files/write', { path, content: Buffer.from(content).toString('base64'), intent }, endpoint)
     return data.outcome as { operation: 'create' | 'replace'; version: string }
   }
@@ -52,6 +85,41 @@ export class DaemonFilesClient {
 
   async rename(src: string, dst: string, endpoint?: string): Promise<void> {
     await this.post('/files/rename', { src, dst }, endpoint)
+  }
+
+  async deleteFile(
+    path: string,
+    opts?: { expectedVersion?: string; maxBasisBytes?: number },
+    endpoint?: string,
+  ): Promise<{ before: string | null }> {
+    const data = await this.post('/files/delete', {
+      path,
+      expectedVersion: opts?.expectedVersion,
+      maxBasisBytes: opts?.maxBasisBytes,
+    }, endpoint)
+    return data as { before: string | null }
+  }
+
+  async moveFile(
+    src: string,
+    dst: string,
+    opts?: {
+      expectedSourceVersion?: string
+      expectedDestination?: DaemonWriteIntent
+      content?: Uint8Array
+      maxBasisBytes?: number
+    },
+    endpoint?: string,
+  ): Promise<DaemonMoveOutcome> {
+    const data = await this.post('/files/move', {
+      src,
+      dst,
+      expectedSourceVersion: opts?.expectedSourceVersion,
+      expectedDestination: opts?.expectedDestination,
+      content: opts?.content !== undefined ? Buffer.from(opts.content).toString('base64') : undefined,
+      maxBasisBytes: opts?.maxBasisBytes,
+    }, endpoint)
+    return data as DaemonMoveOutcome
   }
 
   private async post(path: string, body: unknown, endpoint?: string): Promise<any> {

@@ -14,16 +14,21 @@ import {
   FsError,
   FsTargetKey,
   FsVersion,
+  type FsDeleteOutcome,
   type FsDirEntry,
   type FsEditOutcome,
   type FsEditRequest,
+  type FsErrorCode,
   type FsInfo,
+  type FsMoveOutcome,
   type FsPathInfo,
   type FsTarget,
+  type FsWriteBytesOutcome,
   type FsWriteIntent,
   type FsWriteOutcome,
 } from '@deepseek-ai/dsh-fs'
-import { DaemonFilesClient, DaemonError } from './client.ts'
+import { applyHunks, type PatchHunk } from '@deepseek-ai/dsh-fs-patch'
+import { DaemonFilesClient, DaemonError, type DaemonWriteIntent } from './client.ts'
 import { PathTranslator } from './translate.ts'
 
 export const name = '@visecy/dsh-fs-k8s'
@@ -69,6 +74,7 @@ interface WorkspaceEndpointService {
 }
 
 const BINARY_SAMPLE = 8192
+const DEFAULT_MAX_BASIS_BYTES = 10 * 1024 * 1024
 
 function isText(bytes: Uint8Array): boolean {
   if (bytes.includes(0)) return false
@@ -77,6 +83,60 @@ function isText(bytes: Uint8Array): boolean {
     return true
   } catch {
     return false
+  }
+}
+
+function decodeStrictText(bytes: Uint8Array, verb: string, displayPath: string): string {
+  if (bytes.includes(0)) {
+    throw new FsError(`cannot ${verb} "${displayPath}": binary file`, 'FS_NOT_TEXT')
+  }
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+  } catch (cause) {
+    throw new FsError(`cannot ${verb} "${displayPath}": invalid UTF-8 text`, 'FS_NOT_TEXT', { cause })
+  }
+}
+
+function normalizeLf(text: string): string {
+  return text.replaceAll('\r\n', '\n')
+}
+
+function crlfOf(raw: string): boolean {
+  const sample = raw.slice(0, 4096)
+  const crlf = sample.split('\r\n').length - 1
+  return crlf > sample.split('\n').length - 1 - crlf
+}
+
+function restoreLineEndings(content: string, crlf: boolean): string {
+  return crlf ? normalizeLf(content).split('\n').join('\r\n') : content
+}
+
+function toDaemonIntent(expected: FsWriteIntent | undefined): DaemonWriteIntent | undefined {
+  if (expected === undefined) return undefined
+  return expected.kind === 'createIfAbsent'
+    ? { kind: 'createIfAbsent' }
+    : { kind: 'replaceIfVersion', version: expected.version }
+}
+
+function daemonCodeToFsCode(code: string): FsErrorCode {
+  switch (code) {
+    case 'NOT_FOUND':
+      return 'FS_NOT_FOUND'
+    case 'ALREADY_EXISTS':
+      return 'FS_NOT_OBSERVED'
+    case 'VERSION_CONFLICT':
+      return 'FS_STALE_VERSION'
+    case 'OUT_OF_ROOT':
+    case 'PERMISSION_DENIED':
+      return 'FS_PERMISSION_DENIED'
+    case 'NOT_DIRECTORY':
+      return 'FS_NOT_DIRECTORY'
+    case 'NOT_REGULAR_FILE':
+      return 'FS_NOT_REGULAR_FILE'
+    case 'SAME_TARGET':
+      return 'FS_SAME_TARGET'
+    default:
+      return 'FS_IO_ERROR'
   }
 }
 
@@ -297,20 +357,7 @@ export class FsK8s extends FileSystem {
   private asFsError(e: unknown): FsError {
     if (e instanceof FsError) return e
     if (e instanceof DaemonError) {
-      switch (e.code) {
-        case 'NOT_FOUND':
-          return new FsError(e.message, 'FS_NOT_FOUND')
-        case 'VERSION_CONFLICT':
-          return new FsError(e.message, 'FS_STALE_VERSION')
-        case 'OUT_OF_ROOT':
-          return new FsError(e.message, 'FS_PERMISSION_DENIED')
-        case 'NOT_DIRECTORY':
-          return new FsError(e.message, 'FS_NOT_DIRECTORY')
-        case 'NOT_REGULAR_FILE':
-          return new FsError(e.message, 'FS_NOT_REGULAR_FILE')
-        default:
-          return new FsError(e.message, 'FS_IO_ERROR')
-      }
+      return new FsError(e.message, daemonCodeToFsCode(e.code))
     }
     return new FsError((e as Error).message, 'FS_IO_ERROR')
   }
@@ -687,32 +734,46 @@ export class FsK8s extends FileSystem {
   }
 
   override async writeText(target: FsTarget, content: string, expected?: FsWriteIntent, signal?: AbortSignal, sandboxPolicy?: unknown): Promise<FsWriteOutcome> {
+    if (signal?.aborted) throw new FsError('write aborted', 'FS_ABORTED')
     try {
       const daemonPath = this.daemonPathOf(target)
       const endpoint = await this.endpointFor(target)
       let before: string | null = null
       try {
-        const info = await this.client.info(daemonPath, endpoint)
-        if (info !== undefined && info.type === 'file') {
+        const info = await this.client.info(daemonPath, endpoint, { follow: true })
+        if (info !== undefined && info.type === 'file' && (info.size ?? 0) < DEFAULT_MAX_BASIS_BYTES) {
           const bytes = await this.client.read(daemonPath, undefined, endpoint)
-          if (isText(bytes)) before = new TextDecoder('utf-8').decode(bytes).replace(/\r\n/g, '\
-')
+          if (isText(bytes)) before = normalizeLf(new TextDecoder('utf-8').decode(bytes))
         }
       } catch {
         // absent
       }
-      const intent = expected === undefined
-        ? undefined
-        : expected.kind === 'createIfAbsent'
-          ? { kind: 'createIfAbsent' as const }
-          : { kind: 'replaceIfVersion' as const, version: expected.version }
-      const outcome = await this.client.write(daemonPath, new TextEncoder().encode(content), intent, endpoint)
+      const outcome = await this.client.write(
+        daemonPath,
+        new TextEncoder().encode(content),
+        toDaemonIntent(expected),
+        endpoint,
+      )
       return {
         operation: outcome.operation === 'create' ? 'create' : 'update',
         version: FsVersion(outcome.version),
         before: outcome.operation === 'create' ? null : before,
-        after: content.replace(/\r\n/g, '\
-'),
+        after: normalizeLf(content),
+      }
+    } catch (e) {
+      this.mapError(e)
+    }
+  }
+
+  override async writeBytes(target: FsTarget, data: Uint8Array, expected?: FsWriteIntent, signal?: AbortSignal, sandboxPolicy?: unknown): Promise<FsWriteBytesOutcome> {
+    if (signal?.aborted) throw new FsError('write aborted', 'FS_ABORTED')
+    try {
+      const daemonPath = this.daemonPathOf(target)
+      const endpoint = await this.endpointFor(target)
+      const outcome = await this.client.write(daemonPath, data, toDaemonIntent(expected), endpoint)
+      return {
+        operation: outcome.operation === 'create' ? 'create' : 'update',
+        version: FsVersion(outcome.version),
       }
     } catch (e) {
       this.mapError(e)
@@ -720,38 +781,252 @@ export class FsK8s extends FileSystem {
   }
 
   override async editText(target: FsTarget, edit: FsEditRequest, expected?: { version: FsVersion }, signal?: AbortSignal, sandboxPolicy?: unknown): Promise<FsEditOutcome> {
+    if (signal?.aborted) throw new FsError('edit aborted', 'FS_ABORTED')
     try {
       const daemonPath = this.daemonPathOf(target)
       const endpoint = await this.endpointFor(target)
-      const info = await this.client.info(daemonPath, endpoint)
-      if (info === undefined) throw new FsError('no such file', 'FS_EDIT_NOT_FOUND')
-      let currentVersion: FsVersion | undefined
-      if (expected !== undefined) {
-        const st = await this.stat(target)
-        currentVersion = st?.version
-        if (currentVersion === undefined || currentVersion !== expected.version) {
-          throw new FsError('stale version', 'FS_STALE_VERSION')
-        }
+      const info = await this.client.info(daemonPath, endpoint, { follow: true })
+      if (info === undefined) {
+        if (expected !== undefined) throw new FsError(`cannot edit "${target.displayPath}": file changed since it was read`, 'FS_STALE_VERSION')
+        throw new FsError('no such file', 'FS_EDIT_NOT_FOUND')
+      }
+      if (info.type !== 'file') {
+        throw new FsError(`cannot edit "${target.displayPath}": not a regular file`, 'FS_NOT_REGULAR_FILE')
+      }
+      const currentVersion = FsVersion(info.version ?? `v-${info.modifiedTime ?? 0}-${info.size ?? 0}`)
+      if (expected !== undefined && currentVersion !== expected.version) {
+        throw new FsError('stale version', 'FS_STALE_VERSION')
       }
       const bytes = await this.client.read(daemonPath, undefined, endpoint)
-      if (!isText(bytes)) throw new FsError('binary file', 'FS_NOT_TEXT')
-      const current = new TextDecoder('utf-8').decode(bytes)
+      const raw = decodeStrictText(bytes, 'edit', target.displayPath)
+      const crlf = crlfOf(raw)
+      const current = normalizeLf(raw)
+      const oldString = normalizeLf(edit.oldString)
+      const newString = normalizeLf(edit.newString)
       let next: string
       if (edit.replaceAll) {
-        if (!current.includes(edit.oldString)) throw new FsError('pattern not found', 'FS_EDIT_NOT_FOUND')
-        next = current.split(edit.oldString).join(edit.newString)
+        if (!current.includes(oldString)) throw new FsError('pattern not found', 'FS_EDIT_NOT_FOUND')
+        next = current.split(oldString).join(newString)
       } else {
-        const idx = current.indexOf(edit.oldString)
+        const idx = current.indexOf(oldString)
         if (idx === -1) throw new FsError('pattern not found', 'FS_EDIT_NOT_FOUND')
-        const second = current.indexOf(edit.oldString, idx + edit.oldString.length)
+        const second = current.indexOf(oldString, idx + oldString.length)
         if (second !== -1) throw new FsError('ambiguous edit', 'FS_AMBIGUOUS_EDIT')
-        next = current.slice(0, idx) + edit.newString + current.slice(idx + edit.oldString.length)
+        next = current.slice(0, idx) + newString + current.slice(idx + oldString.length)
       }
-      const st2 = await this.stat(target)
-      const outcome = await this.client.write(daemonPath, new TextEncoder().encode(next), { kind: 'replaceIfVersion', version: st2?.version ?? '' }, endpoint)
-      return { version: FsVersion(outcome.version), before: current.replace(/\r\n/g, '\
-'), after: next.replace(/\r\n/g, '\
-') }
+      const outcome = await this.client.write(
+        daemonPath,
+        new TextEncoder().encode(restoreLineEndings(next, crlf)),
+        { kind: 'replaceIfVersion', version: currentVersion },
+        endpoint,
+      )
+      return { version: FsVersion(outcome.version), before: current, after: next }
+    } catch (e) {
+      this.mapError(e)
+    }
+  }
+
+  override async patchText(
+    target: FsTarget,
+    hunks: readonly PatchHunk[],
+    expected?: { version: FsVersion },
+    signal?: AbortSignal,
+    sandboxPolicy?: unknown,
+  ): Promise<FsEditOutcome> {
+    if (signal?.aborted) throw new FsError('patch aborted', 'FS_ABORTED')
+    try {
+      const daemonPath = this.daemonPathOf(target)
+      const endpoint = await this.endpointFor(target)
+      const info = await this.client.info(daemonPath, endpoint, { follow: true })
+      if (info === undefined) {
+        throw new FsError(`cannot patch "${target.displayPath}": file changed since it was read`, 'FS_STALE_VERSION')
+      }
+      if (info.type !== 'file') {
+        throw new FsError(`cannot patch "${target.displayPath}": not a regular file`, 'FS_NOT_REGULAR_FILE')
+      }
+      const currentVersion = FsVersion(info.version ?? `v-${info.modifiedTime ?? 0}-${info.size ?? 0}`)
+      if (expected !== undefined && currentVersion !== expected.version) {
+        throw new FsError(`cannot patch "${target.displayPath}": file changed since it was read`, 'FS_STALE_VERSION')
+      }
+      const bytes = await this.client.read(daemonPath, undefined, endpoint)
+      const raw = decodeStrictText(bytes, 'patch', target.displayPath)
+      const crlf = crlfOf(raw)
+      const before = normalizeLf(raw)
+      const patched = applyHunks(before, hunks)
+      if (!patched.ok) {
+        throw new FsError(
+          `cannot patch "${target.displayPath}": hunk at patch line ${patched.failure.hunkLineNumber} (${patched.failure.stage}) does not match`,
+          'FS_PATCH_MISMATCH',
+        )
+      }
+      if (signal?.aborted) throw new FsError('patch aborted', 'FS_ABORTED')
+      const outcome = await this.client.write(
+        daemonPath,
+        new TextEncoder().encode(restoreLineEndings(patched.after, crlf)),
+        { kind: 'replaceIfVersion', version: currentVersion },
+        endpoint,
+      )
+      return {
+        version: FsVersion(outcome.version),
+        before,
+        after: patched.after,
+      }
+    } catch (e) {
+      this.mapError(e)
+    }
+  }
+
+  override async deleteFile(
+    target: FsTarget,
+    expected?: { version: FsVersion },
+    signal?: AbortSignal,
+    sandboxPolicy?: unknown,
+  ): Promise<FsDeleteOutcome> {
+    if (signal?.aborted) throw new FsError('delete aborted', 'FS_ABORTED')
+    try {
+      const daemonPath = this.daemonPathOf(target)
+      const endpoint = await this.endpointFor(target)
+      return await this.client.deleteFile(daemonPath, {
+        expectedVersion: expected?.version,
+        maxBasisBytes: DEFAULT_MAX_BASIS_BYTES,
+      }, endpoint)
+    } catch (e) {
+      this.mapError(e)
+    }
+  }
+
+  override async moveFile(
+    source: FsTarget,
+    destination: FsTarget,
+    options: {
+      hunks?: readonly PatchHunk[]
+      expectedSource?: { version: FsVersion }
+      expectedDestination?: FsWriteIntent
+    },
+    signal?: AbortSignal,
+    sandboxPolicy?: unknown,
+  ): Promise<FsMoveOutcome> {
+    if (signal?.aborted) throw new FsError('move aborted', 'FS_ABORTED')
+    if (source.targetKey === destination.targetKey) {
+      throw new FsError(`cannot move "${source.displayPath}" to itself`, 'FS_SAME_TARGET')
+    }
+    try {
+      const srcEndpoint = await this.endpointFor(source)
+      const dstEndpoint = await this.endpointFor(destination)
+      const srcDaemonPath = this.daemonPathOf(source)
+      const dstDaemonPath = this.daemonPathOf(destination)
+
+      const srcInfo = await this.client.info(srcDaemonPath, srcEndpoint, { follow: true })
+      if (srcInfo === undefined) {
+        throw new FsError(`cannot move "${source.displayPath}": file changed since it was read`, 'FS_STALE_VERSION')
+      }
+      if (srcInfo.type !== 'file') {
+        throw new FsError(`cannot move "${source.displayPath}": not a regular file`, 'FS_NOT_REGULAR_FILE')
+      }
+      const loadedVersion = FsVersion(srcInfo.version ?? `v-${srcInfo.modifiedTime ?? 0}-${srcInfo.size ?? 0}`)
+      if (options.expectedSource !== undefined && loadedVersion !== options.expectedSource.version) {
+        throw new FsError(`cannot move "${source.displayPath}": file changed since it was read`, 'FS_STALE_VERSION')
+      }
+
+      const rawBytes = await this.client.read(srcDaemonPath, undefined, srcEndpoint)
+      const rawText = decodeStrictText(rawBytes, 'move', source.displayPath)
+      const crlf = crlfOf(rawText)
+      const before = normalizeLf(rawText)
+
+      let after = before
+      if (options.hunks !== undefined) {
+        const patched = applyHunks(before, options.hunks)
+        if (!patched.ok) {
+          throw new FsError(
+            `cannot patch "${source.displayPath}": hunk at patch line ${patched.failure.hunkLineNumber} (${patched.failure.stage}) does not match`,
+            'FS_PATCH_MISMATCH',
+          )
+        }
+        after = patched.after
+      }
+
+      if (signal?.aborted) throw new FsError('move aborted', 'FS_ABORTED')
+      const storedBytes = new TextEncoder().encode(restoreLineEndings(after, crlf))
+
+      if (srcEndpoint === dstEndpoint) {
+        const moved = await this.client.moveFile(
+          srcDaemonPath,
+          dstDaemonPath,
+          {
+            expectedSourceVersion: loadedVersion,
+            expectedDestination: toDaemonIntent(options.expectedDestination),
+            content: storedBytes,
+            maxBasisBytes: DEFAULT_MAX_BASIS_BYTES,
+          },
+          srcEndpoint,
+        )
+        const destOutcome: FsWriteOutcome = {
+          operation: moved.destination.operation === 'create' ? 'create' : 'update',
+          version: FsVersion(moved.destination.version),
+          before: moved.destination.before,
+          after,
+        }
+        if (moved.sourceDeleted) {
+          return {
+            sourceBefore: moved.sourceBefore,
+            destination: destOutcome,
+            sourceDeleted: true,
+          }
+        }
+        return {
+          sourceBefore: moved.sourceBefore,
+          destination: destOutcome,
+          sourceDeleted: false,
+          sourceFailure: {
+            code: daemonCodeToFsCode(moved.sourceFailure.code),
+            message: moved.sourceFailure.message,
+          },
+        }
+      }
+
+      // Cross-workspace move across two distinct pod daemons: publish destination first, then remove source.
+      let dstBefore: string | null = null
+      try {
+        const dstInfo = await this.client.info(dstDaemonPath, dstEndpoint, { follow: true })
+        if (dstInfo !== undefined && dstInfo.type === 'file' && (dstInfo.size ?? 0) < DEFAULT_MAX_BASIS_BYTES && storedBytes.byteLength < DEFAULT_MAX_BASIS_BYTES) {
+          const bytes = await this.client.read(dstDaemonPath, undefined, dstEndpoint)
+          if (isText(bytes)) dstBefore = normalizeLf(new TextDecoder('utf-8').decode(bytes))
+        }
+      } catch {
+        // absent
+      }
+      const written = await this.client.write(
+        dstDaemonPath,
+        storedBytes,
+        toDaemonIntent(options.expectedDestination),
+        dstEndpoint,
+      )
+      const destOutcome: FsWriteOutcome = {
+        operation: written.operation === 'create' ? 'create' : 'update',
+        version: FsVersion(written.version),
+        before: written.operation === 'create' ? null : dstBefore,
+        after,
+      }
+      const sourceBefore = Buffer.byteLength(before, 'utf8') < DEFAULT_MAX_BASIS_BYTES ? before : null
+      try {
+        await this.client.deleteFile(srcDaemonPath, { expectedVersion: loadedVersion, maxBasisBytes: 0 }, srcEndpoint)
+        return {
+          sourceBefore,
+          destination: destOutcome,
+          sourceDeleted: true,
+        }
+      } catch (deleteErr) {
+        const fsErr = this.asFsError(deleteErr)
+        return {
+          sourceBefore,
+          destination: destOutcome,
+          sourceDeleted: false,
+          sourceFailure: {
+            code: fsErr.code,
+            message: fsErr.message,
+          },
+        }
+      }
     } catch (e) {
       this.mapError(e)
     }

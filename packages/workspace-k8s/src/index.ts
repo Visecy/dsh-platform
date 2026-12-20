@@ -8,7 +8,7 @@
 import { Context, Service } from '@deepseek-ai/cordis'
 import * as k8s from '@kubernetes/client-node'
 import { K8sPodController, parsePodLabels, type PodController, type WorkspacePodSpec } from './k8s-client.ts'
-import { registerWorkspaceApi } from './api.ts'
+import { registerWorkspaceApi, type WebServerLike } from './api.ts'
 import { WorkspaceManagement } from './management.ts'
 import { WorkspaceMetricsSampler } from './metrics.ts'
 import { HostWorkspaceRegistry } from './registry.ts'
@@ -308,7 +308,7 @@ export function apply(ctx: Context, config: Config | undefined): void {
     destroy: (workspaceId) => deleteWorkspace(workspaceId),
     logger: ctx.logger,
   })
-  ctx.on('domain/changed', (change: unknown) => recordDeletions.handle(change))
+  ;(ctx as unknown as { on(event: string, cb: (arg: unknown) => void): void }).on('domain/changed', (change) => recordDeletions.handle(change))
 
   const reconciler = new WorkspaceReconciler({
     controller: runtime.podController,
@@ -353,7 +353,7 @@ export function apply(ctx: Context, config: Config | undefined): void {
     limits: config.resources,
   })
   metricsSampler.start()
-  ctx.on('dispose', () => metricsSampler.stop())
+  ctx.effect(() => () => metricsSampler.stop(), 'dsh-workspace-k8s: metricsSampler')
 
   const management = new WorkspaceManagement({
     controller: runtime.podController,
@@ -385,7 +385,7 @@ export function apply(ctx: Context, config: Config | undefined): void {
   // (rather than a load-time ctx.get) lets cordis defer this block until
   // after the webserver service has actually been constructed.
   ctx.inject(['webServer'], (webCtx) => {
-    const webServer = webCtx.get('webServer') as { register(route: { kind: 'prefix' | 'exact'; path: string; handler: (req: unknown, res: unknown) => unknown }): () => void } | undefined
+    const webServer = webCtx.get('webServer') as WebServerLike | undefined
     if (webServer === undefined) return
     ctx.effect(() => registerWorkspaceApi(webServer, management), 'dsh-workspace-k8s: /workspaces/api routes')
   })

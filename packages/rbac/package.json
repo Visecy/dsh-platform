@@ -1,8 +1,0 @@
-{
-  "name": "@visecy/dsh-rbac",
-  "version": "0.1.13",
-  "type": "module",
-  "private": true,
-  "dependencies": {},
-  "license": "MIT"
-}

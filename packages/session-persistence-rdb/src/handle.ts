@@ -31,7 +31,7 @@ import type {
   SessionHandleReadOptions,
   SessionHandleReadResult,
 } from "@deepseek-ai/dsh-session-persistence";
-import type { StoredLog } from "./migrate.ts";
+import type { StoredLog } from "./codec.ts";
 
 /** Maximum intentional wait before a routed live session batch starts writing. */
 export const LIVE_WRITE_BATCH_MAX_DELAY_MS = 200;
@@ -42,13 +42,8 @@ export const LIVE_WRITE_BATCH_MAX_DELAY_MS = 200;
  * contracts.
  */
 export interface RdbHandleStorage {
-  /** Decode one stored log (migrating released formats); `undefined` when absent. */
+  /** Decode one stored log; `undefined` when absent. */
   loadStored(id: SessionId, signal?: AbortSignal): Promise<StoredLog | undefined>;
-  /**
-   * Rewrite a released-format log into the current format in one transaction and
-   * return its decoded successor (see the service's in-place migration).
-   */
-  rewriteStored(log: StoredLog): Promise<StoredLog>;
   /** Append one validated batch to a session's stored tail in one transaction. */
   appendBatch(
     meta: SessionHeader,

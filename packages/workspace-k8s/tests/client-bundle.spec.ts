@@ -130,6 +130,7 @@ describe('shipped client bundle', () => {
       'sidebar.panellist',
       'conversation.hero.workspace.directoryFlow',
       'sidebar.workspaces.directoryFlow',
+      'workspace.picker.directoryFlow',
       'conversation.view',
     ])
     expect(registered.map((r) => r.slot)).toEqual([
@@ -137,6 +138,7 @@ describe('shipped client bundle', () => {
       'sidebar.panellist',
       'conversation.hero.workspace.directoryFlow',
       'sidebar.workspaces.directoryFlow',
+      'workspace.picker.directoryFlow',
       'conversation.view',
     ])
     expect(registered.find((r) => r.slot === 'main')?.options.key).toBe('workspace-status')
@@ -174,7 +176,7 @@ describe('shipped client bundle', () => {
     // its own HTTP snapshot, and the dialog commits through its own injected
     // share.
     expect(requested).toEqual([])
-    // main + sidebar.panellist + the two directory-flow seats + the 工作区 view.
-    expect(registered).toHaveLength(5)
+    // main + sidebar.panellist + the three directory-flow seats + the 工作区 view.
+    expect(registered).toHaveLength(6)
   })
 })

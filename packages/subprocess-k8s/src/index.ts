@@ -267,12 +267,12 @@ class RemoteHandle implements SubprocessHandle {
   readonly stderr: Readable | undefined
   /** Separate caller-owned channel; this provider offers none, but the seam property must exist. */
   readonly control: Duplex | undefined = undefined
-  readonly collected: SubprocessCollectedOutputs = {}
+  readonly collected: SubprocessCollectedOutputs
   readonly done: Promise<SubprocessOutcome>
   private cmdId: string
   private resolveDone!: (o: SubprocessOutcome) => void
   private rejectDone!: (e: Error) => void
-  private pollers: Array<{ stop(): void }> = []
+  private pollers: Array<{ stop(): void; flush(): Promise<void> }> = []
   private readers: CollectReader[] = []
   private terminated = false
   private counted = false
@@ -320,8 +320,10 @@ class RemoteHandle implements SubprocessHandle {
       return reader
     }
 
-    this.collected.stdout = mkCollect('stdout')
-    this.collected.stderr = mkCollect('stderr')
+    this.collected = {
+      stdout: mkCollect('stdout'),
+      stderr: mkCollect('stderr'),
+    }
   }
 
   async start(): Promise<void> {

@@ -97,10 +97,10 @@ describe('FsK8s', () => {
     expect(child?.target.targetKey).toBe(`dsh-k8s:${wsRoot}/dir/one.txt`)
   })
 
-  it('writeText createIfAbsent conflicts on existing', async () => {
+  it('writeText createIfAbsent conflicts on existing with FS_NOT_OBSERVED', async () => {
     await fs.writeText(t('/c.txt'), 'first')
     await expect(fs.writeText(t('/c.txt'), 'second', { kind: 'createIfAbsent' }))
-      .rejects.toMatchObject({ code: 'FS_IO_ERROR' })
+      .rejects.toMatchObject({ code: 'FS_NOT_OBSERVED' })
   })
 
   it('editText replaces literal and enforces version', async () => {
@@ -196,5 +196,89 @@ describe('FsK8s', () => {
     expect(await readFile(join(root, 'at-root.txt'), 'utf8')).toBe('root-relative')
     const info = await fs.stat(t('/at-root.txt'))
     expect(info?.size).toBe('root-relative'.length)
+  })
+
+  describe('DSH 0.3 FileSystem mutations', () => {
+    it('writeBytes writes exact binary bytes and enforces guards', async () => {
+      const target = t('/raw.bin')
+      const payload = new Uint8Array([0x00, 0x01, 0xfe, 0xff, 0x0d, 0x0a])
+      const created = await fs.writeBytes(target, payload, { kind: 'createIfAbsent' })
+      expect(created.operation).toBe('create')
+      expect([...await fs.readBytes(target, undefined, 64)]).toEqual([...payload])
+
+      await expect(fs.writeBytes(target, payload, { kind: 'createIfAbsent' }))
+        .rejects.toMatchObject({ code: 'FS_NOT_OBSERVED' })
+
+      const updated = await fs.writeBytes(target, new Uint8Array([9, 8, 7]), {
+        kind: 'replaceIfVersion',
+        version: created.version,
+      })
+      expect(updated.operation).toBe('update')
+      expect([...await fs.readBytes(target, undefined, 64)]).toEqual([9, 8, 7])
+    })
+
+    it('patchText applies hunks, preserves CRLF, and rejects mismatch/stale', async () => {
+      const target = t('/patch-crlf.txt')
+      const written = await fs.writeText(target, 'alpha\r\nbeta\r\ngamma\r\n')
+      const patched = await fs.patchText(
+        target,
+        [{ lineNumber: 1, oldLines: ['alpha', 'beta'], newLines: ['alpha', 'BETA'], isEndOfFile: false }],
+        { version: written.version },
+      )
+      expect(patched.before).toBe('alpha\nbeta\ngamma\n')
+      expect(patched.after).toBe('alpha\nBETA\ngamma\n')
+      // Raw bytes on disk must preserve CRLF
+      const raw = new TextDecoder().decode(await fs.readBytes(target, undefined, 1024))
+      expect(raw).toBe('alpha\r\nBETA\r\ngamma\r\n')
+
+      // Stale version fails FS_STALE_VERSION
+      await expect(fs.patchText(
+        target,
+        [{ lineNumber: 1, oldLines: ['BETA'], newLines: ['x'], isEndOfFile: false }],
+        { version: written.version },
+      )).rejects.toMatchObject({ code: 'FS_STALE_VERSION' })
+
+      // Unmatched hunk fails FS_PATCH_MISMATCH
+      await expect(fs.patchText(
+        target,
+        [{ lineNumber: 3, oldLines: ['does-not-exist'], newLines: ['x'], isEndOfFile: false }],
+        { version: patched.version },
+      )).rejects.toMatchObject({ code: 'FS_PATCH_MISMATCH' })
+    })
+
+    it('deleteFile enforces version, returns LF basis, and rejects directories/missing', async () => {
+      const target = t('/delete-me.txt')
+      const w = await fs.writeText(target, 'one\r\ntwo\r\n')
+      await expect(fs.deleteFile(target, { version: 'stale' as any }))
+        .rejects.toMatchObject({ code: 'FS_STALE_VERSION' })
+      const deleted = await fs.deleteFile(target, { version: w.version })
+      expect(deleted.before).toBe('one\ntwo\n')
+      expect(await fs.stat(target)).toBeUndefined()
+      await expect(fs.deleteFile(target)).rejects.toMatchObject({ code: 'FS_STALE_VERSION' })
+
+      await fs.writeText(t('/deldir/child.txt'), 'x')
+      await expect(fs.deleteFile(t('/deldir'))).rejects.toMatchObject({ code: 'FS_NOT_REGULAR_FILE' })
+    })
+
+    it('moveFile patches, preserves CRLF, removes source, and rejects same target', async () => {
+      const src = t('/mv-src.txt')
+      const dst = t('/mv-sub/mv-dst.txt')
+      const w = await fs.writeText(src, 'first\r\nsecond\r\n')
+
+      await expect(fs.moveFile(src, src, {})).rejects.toMatchObject({ code: 'FS_SAME_TARGET' })
+
+      const moved = await fs.moveFile(src, dst, {
+        expectedSource: { version: w.version },
+        expectedDestination: { kind: 'createIfAbsent' },
+        hunks: [{ lineNumber: 1, oldLines: ['second'], newLines: ['SECOND'], isEndOfFile: false }],
+      })
+      expect(moved.sourceDeleted).toBe(true)
+      expect(moved.sourceBefore).toBe('first\nsecond\n')
+      expect(moved.destination.operation).toBe('create')
+      expect(moved.destination.before).toBeNull()
+      expect(moved.destination.after).toBe('first\nSECOND\n')
+      expect(await fs.stat(src)).toBeUndefined()
+      expect(new TextDecoder().decode(await fs.readBytes(dst, undefined, 1024))).toBe('first\r\nSECOND\r\n')
+    })
   })
 })

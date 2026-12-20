@@ -4,13 +4,14 @@
   "type": "module",
   "private": false,
   "dependencies": {
-    "@deepseek-ai/cordis": "^4.0.5",
-    "@deepseek-ai/dsh-fs": "0.2.1-rc.2"
+    "@deepseek-ai/cordis": "^4.2.1",
+    "@deepseek-ai/dsh-fs": "0.3.0-rc.4",
+    "@deepseek-ai/dsh-fs-patch": "0.3.0-rc.4"
   },
   "devDependencies": {
-    "@types/node": "^22.20.1",
+    "@types/node": "^26.2.0",
     "@visecy/dsh-sandbox-daemon": "workspace:*",
-    "typescript": "^5.5.2",
+    "typescript": "^7.0.2",
     "vitest": "^2.1.0"
   },
   "scripts": {

@@ -1,4 +1,5 @@
 // src/index.ts
+import { Context } from "@deepseek-ai/cordis";
 import z from "@deepseek-ai/schemastery";
 import { formatWithOptions } from "node:util";
 var name = "@visecy/dsh-logging-stdout";
@@ -20,7 +21,7 @@ function render(message) {
 }
 function apply(ctx, config = {}) {
   const threshold = RANK[config?.level ?? "warn"];
-  const root = ctx.root;
+  const root = ctx[Context.root];
   const existing = root[SINK];
   if (existing !== void 0) {
     existing.refs += 1;

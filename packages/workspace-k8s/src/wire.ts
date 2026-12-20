@@ -112,7 +112,7 @@ export interface WorkspaceStatusService {
   list(): WorkspaceState[]
 }
 
-export function wireWorkspaceLifecycle(ctx: Context & EventBus, opts: WireOptions): {
+export function wireWorkspaceLifecycle(ctx: Context, opts: WireOptions): {
   resolveEndpoint: (workspaceId: string) => Promise<string>
   isWorkspace: (workspaceId: string) => Promise<boolean>
   resolveDefault: () => Promise<{ workspaceId: string; path: string; endpoint: string } | undefined>
@@ -123,26 +123,27 @@ export function wireWorkspaceLifecycle(ctx: Context & EventBus, opts: WireOption
   reconcileImages: () => Promise<ImageReconcileResult>
   status: WorkspaceStatusService
 } {
+  const bus = ctx as unknown as EventBus
   const manager = new WorkspaceLifecycleManager(opts.lifecycle)
   const tracker = new SessionTracker(
     {
       onSessionCreated: (cb) => {
-        ctx.on('session/created', (session: SessionLike) => {
+        bus.on('session/created', (session: SessionLike) => {
           cb(String(session.id ?? ''), session.header?.cwd)
         })
       },
       onSessionDisposed: (cb) => {
-        ctx.on('session/disposed', (session: SessionLike) => {
+        bus.on('session/disposed', (session: SessionLike) => {
           cb(String(session.id ?? ''))
         })
       },
       onTurnStarted: (cb) => {
-        ctx.on('session/event', (session: SessionLike, event: SessionEventLike) => {
+        bus.on('session/event', (session: SessionLike, event: SessionEventLike) => {
           if (event.type === 'turn/start') cb(String(session.id ?? ''))
         })
       },
       onTurnEnded: (cb) => {
-        ctx.on('session/event', (session: SessionLike, event: SessionEventLike) => {
+        bus.on('session/event', (session: SessionLike, event: SessionEventLike) => {
           if (event.type === 'turn/end') cb(String(session.id ?? ''))
         })
       },

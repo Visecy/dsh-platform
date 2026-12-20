@@ -32,9 +32,11 @@ function intercept(): void {
       chunks.push(String(chunk))
       return true
     }) as never
+  const stdoutSpy = vi.spyOn(process.stdout, 'write').mockImplementation(sink(stdout))
+  const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(sink(stderr))
   undo = [
-    vi.spyOn(process.stdout, 'write').mockImplementation(sink(stdout)),
-    vi.spyOn(process.stderr, 'write').mockImplementation(sink(stderr)),
+    () => stdoutSpy.mockRestore(),
+    () => stderrSpy.mockRestore(),
   ]
 }
 

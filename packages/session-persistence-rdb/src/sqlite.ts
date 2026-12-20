@@ -14,7 +14,7 @@ import { statSync } from "node:fs";
 import { mkdir, open } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { and, desc, eq, gte, sql } from "drizzle-orm";
+import { and, desc, eq, gte, lt, sql } from "drizzle-orm";
 import { drizzle, type NodeSQLiteDatabase } from "drizzle-orm/node-sqlite";
 import type { SessionHeader, SessionId } from "@deepseek-ai/dsh-session";
 import type { SessionLocation } from "@deepseek-ai/dsh-session-persistence";
@@ -27,7 +27,7 @@ import {
 } from "./backend.ts";
 import { createTablesSql } from "./adapters/index.ts";
 import { sqliteTableDefs } from "./entities/index.ts";
-import { sessionConflictRow, sessionInsertRow, sessionRewriteRow } from "./log.ts";
+import { sessionConflictRow, sessionInsertRow } from "./codec.ts";
 import {
   DEFAULT_BUSY_TIMEOUT_MS,
   SCHEMA_VERSION,
@@ -333,9 +333,9 @@ export class SqliteBackend implements Backend {
   private readonly tx: BackendTx = {
     upsertSession: (meta, inheritedEventCount, incarnation) =>
       this.upsertSession(meta, inheritedEventCount, incarnation),
-    rewriteSessionHeader: (meta, inheritedEventCount) =>
-      this.rewriteSessionHeader(meta, inheritedEventCount),
+    hasSession: (id) => this.hasSession(id),
     getHead: (id) => this.getHead(id),
+    getBridgePrefix: (id, endSeq) => this.getBridgePrefix(id, endSeq),
     insertEvents: (events) => this.insertEvents(events),
     insertBridges: (rows) => this.insertBridges(rows),
     updateHead: (id, headEventId, headSequence) => this.updateHead(id, headEventId, headSequence),
@@ -362,15 +362,26 @@ export class SqliteBackend implements Backend {
       .run();
   }
 
-  private async rewriteSessionHeader(
-    meta: SessionHeader,
-    inheritedEventCount: number,
-  ): Promise<void> {
-    this.db
-      .update(tSessions)
-      .set(sessionRewriteRow(meta, inheritedEventCount))
-      .where(eq(tSessions.fSessionId, meta.id))
-      .run();
+  private async hasSession(id: SessionId): Promise<boolean> {
+    const row = this.db
+      .select({ fSessionId: tSessions.fSessionId })
+      .from(tSessions)
+      .where(eq(tSessions.fSessionId, id))
+      .get() as { fSessionId: string } | undefined;
+    return row !== undefined;
+  }
+
+  private async getBridgePrefix(
+    id: SessionId,
+    endSeq: number,
+  ): Promise<Array<{ fEventId: string; fSequence: number }>> {
+    if (endSeq <= 0) return [];
+    return this.db
+      .select({ fEventId: tSessionEvents.fEventId, fSequence: tSessionEvents.fSequence })
+      .from(tSessionEvents)
+      .where(and(eq(tSessionEvents.fSessionId, id), lt(tSessionEvents.fSequence, endSeq)))
+      .orderBy(tSessionEvents.fSequence)
+      .all() as Array<{ fEventId: string; fSequence: number }>;
   }
 
   private async getHead(
