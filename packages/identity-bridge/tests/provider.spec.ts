@@ -87,11 +87,22 @@ describe('identity-bridge native AuthenticationProvider', () => {
     expect(api.status).toBe(401)
   })
 
-  it('serves / directly (200) with __DSH_TRANSPORT__ when X-Forwarded-User is present', async () => {
-    const root = await get('/', { host: AUTHORITY, 'x-forwarded-user': 'alice' })
+  it('serves / directly (200) with __DSH_TRANSPORT__ and __DSH_OIDC_USER__ when X-Forwarded-User is present', async () => {
+    const root = await get('/', {
+      host: AUTHORITY,
+      'x-forwarded-user': 'alice',
+      'x-forwarded-email': 'alice@example.com',
+      'x-forwarded-preferred-username': 'Alice',
+      'x-forwarded-groups': 'admins',
+    })
     expect(root.status).toBe(200)
     expect(root.headers['set-cookie']).toBeUndefined()
     expect(root.body).toContain('globalThis["__DSH_TRANSPORT__"] = {"ownsHost":true}')
+    expect(root.body).toContain('globalThis["__DSH_OIDC_USER__"] = ')
+    expect(root.body).toContain('"id":"alice"')
+    expect(root.body).toContain('"email":"alice@example.com"')
+    expect(root.body).toContain('"preferredUsername":"Alice"')
+    expect(root.body).toContain('"signOutUrl":"/oauth2/sign_out"')
   })
 
   it('keeps static assets anonymous while enforcing the Host fence', async () => {

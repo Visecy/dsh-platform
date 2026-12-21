@@ -15,6 +15,7 @@
        │    向上游注入 X-Forwarded-User / -Groups（已认证身份）
        └─ dsh web 127.0.0.1:3080          ← 只绑 loopback，Service 不指向它
             ├─ identity-bridge            0.3.0 原生 AuthenticationProvider + __DSH_TRANSPORT__
+            │                             + __DSH_OIDC_USER__ / 侧边栏 OIDC 账号菜单与退出登录
             │                             + ctx.dshAuth（直接验证 sidecar 注入的身份头，无 DSH Cookie）
             ├─ workspace-k8s              工作区生命周期（ensure / sleep / delete / 状态面板 / 3 个 directoryFlow）
             ├─ fs-k8s / subprocess-k8s    把 ctx.fs（含 0.3.0 原子变更）/ ctx.subprocess 路由到工作区 Pod
@@ -34,13 +35,15 @@
 
 ## 身份与信任模型
 
-- 身份**只**来自认证代理注入的请求头（默认 `X-Forwarded-User` / `X-Forwarded-Groups`，
-  可在 `identity-bridge` 的 `userHeader` / `groupsHeader` 改；拒绝 `X-Auth-Request-*`）。
+- 身份**只**来自认证代理注入的请求头（默认 `X-Forwarded-User` / `X-Forwarded-Groups` /
+  `X-Forwarded-Email` / `X-Forwarded-Preferred-Username`，可在 `identity-bridge` 配置中改名；
+  拒绝 `X-Auth-Request-*`）。
 - 该信任是**拓扑性的**：DSH 进程绑 loopback、Pod 内没有第二个调用方、
   Service / Ingress 都不指向应用端口。所以「谁能连到这个端口」等于「谁能冒充任意用户」。
 - `identity-bridge` 通过 DSH 0.3.0 原生 `ctx.connection.authentication.register(provider)` 接管认证，
   无用户头时 fail-closed 返回 `401`，有用户头时按用户 ID 复用 `{ kind: 'owner' }` Peer，不再签发
-  launch token 或 DSH 浏览器 Cookie，从而解锁同 Host 多前缀共存。
+  launch token 或 DSH 浏览器 Cookie，从而解锁同 Host 多前缀共存；同时通过 `webserver/index-inject`
+  按 Peer 注入 `__DSH_OIDC_USER__`，由 `./client` 挂载至 `sidebar.footer.action` 展示当前 OIDC 账号并提供退出登录（`/oauth2/sign_out`，子路径自动带前缀与回跳）。
 - **租户级授权目前未实现**：`ctx.dshAuth` 已提供身份主体，但所有通过认证的用户仍共享同一份控制面状态，
   见 README「已知限制」。
 

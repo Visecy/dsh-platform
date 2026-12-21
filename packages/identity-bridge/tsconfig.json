@@ -11,6 +11,12 @@
     // package's code, so skip lib checking rather than pin an older
     // @types/node or drop test type coverage.
     "skipLibCheck": true,
+    "jsx": "react-jsx",
+    "lib": [
+      "ES2023",
+      "DOM",
+      "DOM.Iterable"
+    ],
     "types": [
       "node"
     ],

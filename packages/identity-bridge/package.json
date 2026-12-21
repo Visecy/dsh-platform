@@ -15,11 +15,13 @@
     "@deepseek-ai/dsh-host-frontend-static": "0.3.0-rc.4",
     "@deepseek-ai/dsh-host-webserver": "0.3.0-rc.4",
     "@types/node": "^26.2.0",
+    "@types/react": "~19.3.0",
+    "react": "^19.3.1",
     "typescript": "^7.0.2",
     "vitest": "^2.1.0"
   },
   "scripts": {
-    "build": "node ../../scripts/build-pkg.mjs identity-bridge src/index.ts",
+    "build": "node ../../scripts/build-pkg.mjs identity-bridge src/index.ts && node ../../scripts/build-identity-bridge-ui.mjs",
     "prepublishOnly": "npm run build",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"
@@ -29,11 +31,28 @@
   },
   "main": "dist/index.js",
   "exports": {
-    "default": "./dist/index.js"
+    ".": {
+      "default": "./dist/index.js"
+    },
+    "./client": {
+      "default": "./lib/client.js"
+    },
+    "./package.json": "./package.json"
   },
   "files": [
-    "dist"
+    "dist",
+    "lib/client.js"
   ],
+  "dsh": {
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-primitives",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-slots"
+      ],
+      "platform": "web"
+    }
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/Visecy/dsh-platform.git",

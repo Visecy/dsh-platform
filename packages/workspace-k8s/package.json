@@ -45,8 +45,7 @@
   },
   "files": [
     "dist",
-    "lib/client.js",
-    "cordis.patch.yml"
+    "lib/client.js"
   ],
   "repository": {
     "type": "git",
@@ -54,9 +53,6 @@
     "directory": "packages/workspace-k8s"
   },
   "dsh": {
-    "bundle": {
-      "patch": "./cordis.patch.yml"
-    },
     "client": {
       "inject": [
         "@deepseek-ai/dsh-client-connection",

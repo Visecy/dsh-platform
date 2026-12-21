@@ -108,6 +108,7 @@ RUN dsh --profile web --dump-config > /dev/null 2>&1 || true \
        @deepseek-ai/dsh-session-store@${DSH_VERSION} \
        @deepseek-ai/dsh-session-auto-resume@${DSH_VERSION} \
        @deepseek-ai/dsh-fs-patch@${DSH_VERSION} \
+       @deepseek-ai/dsh-home-paths@${DSH_VERSION} \
        @deepseek-ai/dsh-error@${DSH_VERSION} \
        @deepseek-ai/dsh-llm@${DSH_VERSION} \
        @deepseek-ai/dsh-scope@${DSH_VERSION} \
@@ -128,6 +129,7 @@ RUN dsh --profile web --dump-config > /dev/null 2>&1 || true \
        @deepseek-ai/dsh-session-data@${DSH_VERSION} \
        @deepseek-ai/dsh-session-store@${DSH_VERSION} \
        @deepseek-ai/dsh-fs-patch@${DSH_VERSION} \
+       @deepseek-ai/dsh-home-paths@${DSH_VERSION} \
        @deepseek-ai/dsh-error@${DSH_VERSION} \
        @deepseek-ai/dsh-llm@${DSH_VERSION} \
        @deepseek-ai/dsh-scope@${DSH_VERSION} \

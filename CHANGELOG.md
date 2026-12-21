@@ -6,6 +6,14 @@
 需要两次 tag 之间的具体改动请直接看 `git log` 与对应 tag 的 diff。
 DSH 基线由 `scripts/check-dsh-version.mjs` 强制，与平台版本的对应关系见 README 的兼容性矩阵。
 
+## 未发布（Unreleased）
+
+- **侧边栏左下角 OIDC 账号显示与退出登录（`@visecy/dsh-identity-bridge`）**：
+  - 服务端新增读取 `X-Forwarded-Email` / `X-Forwarded-Preferred-Username`，通过 `webserver/index-inject` 按登录用户的 `PeerScope` 注入 `globalThis.__DSH_OIDC_USER__`（含自动适配根路径/子路径的 `signOutUrl`）；
+  - 新增 `./client` 浏览器端入口（`dsh.client`），注册至 DSH 官方 `sidebar.footer.action` 插槽，在左下角设置入口上方展示当前登录账号（展开态显示头像 + 名称，折叠态显示头像 + Tooltip），点击菜单可查看邮箱/用户组并执行退出登录（`/oauth2/sign_out`）。
+- **修复 `@visecy/dsh-workspace-k8s` 在插件管理页误显示为“未启用”第三方插件**：移除其残留的 `dsh.bundle` 声明与未使用的 `cordis.patch.yml`（保留 `dsh.client` 加载前端工作区 UI），使平台基础设施组件与用户插件列表边界一致。
+- **第三方插件运行时依赖预装（`dsh-web-platform.Dockerfile`）**：镜像 `web` profile 预装 `@deepseek-ai/dsh-home-paths`，确保 `dsh-rewind-plugin` 等社区插件在 `autoInstallPeers: false` 模式下可直接解析。
+
 ## v0.2.0（预览 · DSH 0.3.0 架构升级）
 
 `v0.2.0` 将平台整体升级至 **DSH `0.3.0-rc.4`**（Node `^24.22.3 || >=26.13.1`、Cordis `^4.2.1`、
