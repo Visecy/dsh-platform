@@ -23,7 +23,7 @@ DeepSeek Harness 多用户平台——插件 monorepo（pnpm workspace）。
 
 | 平台版本 | 目标 DSH | 说明 |
 |---|---|---|
-| 当前 `main` | `0.3.0-rc.4`（npm `latest`） | 四处真值必须一致：`pnpm-lock.yaml`、各 `packages/*/package.json` 的 `@deepseek-ai/dsh-*` 依赖、`docker/dsh-web-platform.Dockerfile` 的 `DSH_VERSION`、`.github/workflows/release.yml` 的 build-args |
+| `v0.2.0`（当前 `main`） | `0.3.0-rc.4`（npm `latest`） | 四处真值必须一致：`pnpm-lock.yaml`、各 `packages/*/package.json` 的 `@deepseek-ai/dsh-*` 依赖、`docker/dsh-web-platform.Dockerfile` 的 `DSH_VERSION`、`.github/workflows/release.yml` 的 build-args |
 | `v0.1.89` – `v0.1.95` | `0.2.1-rc.2` | 历史版本，不再回归验证 |
 | `v0.1.80` – `v0.1.88` | `0.2.0-rc.2` | 历史版本，不再回归验证 |
 

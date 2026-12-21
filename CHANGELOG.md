@@ -1,10 +1,40 @@
 # 变更日志（CHANGELOG）
 
 本仓按 tag 发布：版本格式 `vMAJOR.MINOR.PATCH`，tag 是镜像与插件版本的唯一真值。
-已发布的 tag 覆盖 `v0.1.2` … `v0.1.90`；`v0.1.90` 是当前最新 tag（`main` 即它）。
+已发布的 tag 覆盖 `v0.1.2` … `v0.2.0`；`v0.2.0` 是当前最新 tag（DSH 基线 `0.3.0-rc.4`）。
 **早期 tag（`v0.1.2` – `v0.1.87`）没有留下逐版本说明**，本文件不补造历史条目；
 需要两次 tag 之间的具体改动请直接看 `git log` 与对应 tag 的 diff。
 DSH 基线由 `scripts/check-dsh-version.mjs` 强制，与平台版本的对应关系见 README 的兼容性矩阵。
+
+## v0.2.0（预览 · DSH 0.3.0 架构升级）
+
+`v0.2.0` 将平台整体升级至 **DSH `0.3.0-rc.4`**（Node `^24.22.3 || >=26.13.1`、Cordis `^4.2.1`、
+Schemastery `^3.20.1`、React `^19.3.1`、Zod `^4.6.6`），并趁未上线前完成了一轮不背负历史兼容包袱的架构重构。
+
+### 破坏性变更与清理
+
+- **移除 5 个废弃/空占位包**：删除 `auth-oidc`、`rbac`、`cluster-access`、`daemon-protocol`、`user-domain`。
+- **移除 v0–v3 会话迁移链路**：`session-persistence-rdb` 改为纯 v4 格式，不再依赖 `@deepseek-ai/dsh-session-format-catalog`；不再兼容旧库旧格式日志。
+- **移除 launch-token 跳转握手与 `DSH_PUBLIC_ORIGIN` 覆盖**：`identity-bridge` 彻底改为 DSH 0.3.0 原生 `AuthenticationProvider`。
+
+### 核心架构改进
+
+- **原生 0.3.0 认证（`@visecy/dsh-identity-bridge`）**：通过 `ctx.connection.authentication.register` 直接验证 oauth2-proxy sidecar 注入的 `X-Forwarded-User` / `X-Forwarded-Groups`，按用户复用 `{ kind: 'owner' }` Peer；profile 禁用 `authentication-token` 与 `remote-connection`，不再签发 `Path=/` 的 DSH Cookie，**解锁同 Host 多前缀共存**。
+- **0.3.0 文件系统原子操作（`sandbox-daemon` + `fs-k8s`）**：实现 `writeBytes`、`patchText`（`@deepseek-ai/dsh-fs-patch` + CRLF 保留）、`deleteFile`（`POST /files/delete`）与词典序双锁 `moveFile`（`POST /files/move`）；修复 `writeText`/`editText` 换行符规整缺陷与 `createIfAbsent` → `FS_NOT_OBSERVED` 映射，并采用 `BigInt` stat 高精度版本令牌。
+- **零拷贝 Fork 与 zstd 压缩（`session-persistence-rdb`）**：实现 0.3.0 `parentSource` 零拷贝共享前缀 fork，事件载荷 `>= 1 KiB` 使用 Node 24 原生 zstd 压缩。
+- **存储与日志适配（`storage-db` + `logging-stdout`）**：`storage-db` 实现 0.3.0 `KvUnit.deleteRecords` 批量删除与 `compatibleVersions` 多版本读兼容；`logging-stdout` 适配 Cordis 4.2 `ctx[Context.root]`。
+- **工作区运行时与重启恢复（`workspace-k8s` + profiles）**：
+  - 接入官方 `@deepseek-ai/dsh-session-auto-resume`（默认 `policy: 'ask'` / `unsettledPolicy: 'ask'`，经 `DSH_AUTO_RESUME_POLICY` 可配），控制面重启后可从 PostgreSQL 恢复中断 turn；
+  - 覆盖 0.3.0 新增的第 3 个目录流槽位 `workspace.picker.directoryFlow`，移除已在 0.3.0 内置的重复 `ui-directory-picker-browse` 行；
+  - 修复 `WorkspaceLifecycleManager` 遗漏透传 `runtimeClassName` 的问题；
+  - 重新 vendor `@deepseek-ai/dsh-workspace@0.3.0-rc.4` 测试夹具。
+- **全仓类型检查门禁**：全部 10 个包补齐 `tsconfig.json`，CI 与发布流程启用全仓 `pnpm typecheck`（`tsc --noEmit`）。
+
+### 验证
+
+- 全仓 `pnpm typecheck`（10/10）、`pnpm -r build`、`pnpm -r test`、`check-dsh-version.mjs`、`check-package-manifests.mjs` 全部通过；
+- 0.3.0-rc.4 真实 Profile `--dump-config`（web / headless）stderr 均为 0 字节，三个 auth/subpath 冒烟脚本（含同 Host 多前缀共存）全部通过；
+- 真集群 `dsh-platform` 原地升级实测通过：Dex OIDC + Istio + 原生 0.3.0 认证 + WebSocket `/api/remote.mux` `26/26 ALL PASSED`，工作区 Pod 拉起与 0.3.0 Daemon `/files/{write,move,delete}`、`/commands/run`、`sleep`/`delete` 全链路通过。
 
 ## v0.1.95（预览）
 

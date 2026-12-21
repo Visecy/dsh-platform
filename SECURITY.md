@@ -16,10 +16,11 @@
 ## 信任模型（先读这段再判断影响面）
 
 身份**只**来自认证代理注入的请求头：`X-Forwarded-User` / `X-Forwarded-Groups`
-（`@visecy/dsh-identity-bridge` 默认读这一对，可用 `userHeader` / `groupsHeader` 改名）。
-这两个头**没有签名**，进程内没有任何认证组件，因此唯一的屏障是**拓扑**：
+（`@visecy/dsh-identity-bridge` 通过 DSH 0.3.0 原生 `AuthenticationProvider` 读取这一对头，
+可用 `userHeader` / `groupsHeader` 改名；无用户头时 fail-closed 返回 `401`）。
+这两个头**没有签名**，因此唯一的屏障是**拓扑**：
 
-1. DSH 进程只绑 loopback（镜像 profile 传 `--host 127.0.0.1`；官方 CLI 自身拒绝 `--host 0.0.0.0`，
+1. DSH 进程只绑 loopback（chart 传 `--host 127.0.0.1`；官方 CLI 自身拒绝 `--host 0.0.0.0`，
    `scripts/check-loopback-bind.mjs` 在 harness 里对此做回归断言）；
 2. 没有任何 Service / Ingress / NodePort 指向应用端口，唯一入口是同 pod 的 oauth2-proxy sidecar
    （`kubectl port-forward` 同样算直达，一样会破坏这个前提）；
@@ -29,25 +30,22 @@
 这不是需要绕过的 bug，而是当前设计的直接推论——所以这类问题只在"绕过了上述前提"（例如
 chart 或文档让你把端口发布出去）时才算漏洞，请连同证据一起报告。
 
-此外：`identity-bridge` 明确拒绝把 `X-Auth-Request-*` 当身份读取——该族在 oauth2-proxy 里是
-**响应头**，客户端伪造的不会被清除。官方 `/plugins`（bundle）与 `/plugins/events`（SSE）
-路由自身没有信任检查，它们与未认证调用者之间同样只剩"唯一入口是认证代理"这一条。
+此外：`identity-bridge` 在加载期即明确拒绝把 `X-Auth-Request-*` 配置为身份头——该族在
+oauth2-proxy 里是**响应头**，客户端伪造的不会被清除。
 
 ## 众所周知但不属于漏洞（预览版已知限制）
 
-- **没有多租户授权**：`rbac` / `cluster-access` 是空实现，`ctx.dshAuth` 目前没有消费方。
+- **没有多租户授权**：`ctx.dshAuth` 已解析身份但尚未接入租户级隔离。
   **所有通过认证的用户共享同一份控制面状态**（会话、工作区、模型凭据），并且都能列出 /
   休眠 / 删除彼此的工作区。这是已在 README「已知限制」中记录的现状，不是授权绕过漏洞。
 - **工作区 daemon 没有认证**：`sandbox-daemon` 监听 `0.0.0.0:4390`，提供文件读写、命令执行
   与 PTY，没有任何凭据校验。平台**不会**默认创建 NetworkPolicy；只有显式设置
   `workspace.networkPolicy.enabled=true`（chart）时才会为每个工作区创建一条。同集群任意能访问
   到工作区 Pod IP 的 Pod 都可以读写工作区文件并执行命令——请部署方在命名空间上补默认拒绝。
-- **控制面多副本不受支持**：没有 leader election，多副本会互相回收对方的工作区 Pod。
-- **`/plugins`、`/plugins/events` 无进程内信任检查**（见上）。
-- 预览版不支持的部署形态：子路径发布（`https://host/dsh`）、离线安装、ReadWriteMany 存储；
-  多架构镜像（`linux/amd64` + `linux/arm64`）从下一个 tag 起，更早的 tag 只有 amd64。
-  `restricted` Pod Security Standard 已被满足：控制面与工作区 Pod 都设置
-  `seccompProfile: RuntimeDefault`。详见 README 的「已知限制」。
+- **控制面多副本不受支持**：DSH 控制面仍为单活有状态宿主，无 leader election，多副本会互相冲突。
+- 预览版不支持的部署形态：离线安装、ReadWriteMany 存储、非 Kubernetes 部署。
+  子路径发布（含同 Host 多前缀共存）与双架构镜像（`linux/amd64` + `linux/arm64`）已支持，
+  `restricted` Pod Security Standard 已被满足。详见 README 的「已知限制」。
 
 ## 供应链
 
@@ -57,7 +55,7 @@ chart 或文档让你把端口发布出去）时才算漏洞，请连同证据�
 - 镜像用 buildx 构建 `linux/amd64` + `linux/arm64`，并带 **provenance 与 SBOM** 证明。
 - npm 发布用 **Trusted Publishing（GitHub Actions OIDC）**，发布流程里没有长期 NPM_TOKEN。
 - 镜像内的 `@deepseek-ai/*` 是**未打补丁**的官方 npm 产物（零编译产物补丁、零 webserver
-  fork）。DSH 基线是显式 pin 的 `0.2.1-rc.2`（release candidate），其自身的问题请报给上游。
+  fork）。DSH 基线是显式 pin 的 `0.3.0-rc.4`（release candidate），其自身的问题请报给上游。
 - 只有 `main` 与最新 tag 接受修复；更早的 tag 不再回归验证。
 
 ## 不在范围内
@@ -70,9 +68,9 @@ chart 或文档让你把端口发布出去）时才算漏洞，请连同证据�
 
 ## 支持的版本
 
-只有 `main` 与最新 tag 接受修复。当前 `main` 对应 tag `v0.1.95`（部署 chart 默认 pin 的也是它），
-DSH 基线 `0.2.1-rc.2`，由 `scripts/check-dsh-version.mjs` 在 CI 与发布流程中强制一致。
-更早的 tag（`v0.1.2` – `v0.1.79`，面向 `0.1.5-rc.1` 及更早）不再回归验证。
+只有 `main` 与最新 tag 接受修复。当前 `main` 对应 tag `v0.2.0`（部署 chart `0.2.0` 默认 pin 的也是它），
+DSH 基线 `0.3.0-rc.4`，由 `scripts/check-dsh-version.mjs` 在 CI 与发布流程中强制一致。
+更早的 tag（`v0.1.2` – `v0.1.95`）不再回归验证。
 
 部署侧的安全必读项（`trustedProxyIps` 生产必需、工作区 daemon 的隔离做法）见部署仓
 `dsh-platform-deploy` 的 `SECURITY.md` 与 `docs/deployment.md`。
